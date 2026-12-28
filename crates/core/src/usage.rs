@@ -174,6 +174,34 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     })
 }
 
+/// Output of `agy usage --json` (Antigravity CLI).
+pub fn agy(json: &str, seen: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let groups = v.pointer("/command/data/groups")?.as_array()?;
+    let mut windows = vec![];
+    for g in groups {
+        let gname = g.get("name").and_then(Value::as_str).unwrap_or_default();
+        let primary = gname.to_ascii_lowercase().contains("gemini");
+        let Some(buckets) = g.get("buckets").and_then(Value::as_array) else { continue };
+        for b in buckets {
+            let Some(rem) = num(b, &["remaining_fraction"]) else { continue };
+            let win_kind = b.get("window").and_then(Value::as_str).unwrap_or_default();
+            let length = if win_kind == "5h" { 5 * 3600 } else { 7 * DAY };
+            let used = ((1.0 - rem) * 100.0).clamp(0.0, 100.0) as f32;
+            let resets_at = b.get("reset_time").and_then(moment).unwrap_or(0);
+            let label = if primary {
+                String::new()
+            } else {
+                let short = if gname.contains("Claude") && gname.contains("GPT") { "Claude/GPT" } else { gname };
+                let suffix = if win_kind == "5h" { "5h" } else { "7d" };
+                format!("{short} {suffix}")
+            };
+            windows.push(Window { label, used, resets_at, length });
+        }
+    }
+    (!windows.is_empty()).then(|| Plan { id: "agy".into(), name: "Antigravity".into(), maker: "Antigravity".into(), windows, seen, spare: 0 })
+}
+
 /// One of the files in which T3 Code keeps what it knows about a provider.
 pub fn t3(json: &str) -> Option<Plan> {
     let v: Value = serde_json::from_str(json).ok()?;
@@ -266,6 +294,19 @@ mod tests {
     fn reads_the_last_codex_line() {
         let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
+    }
+    #[test]
+    fn reads_agy() {
+        let sample = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.66,"reset_time":"1970-01-02T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":"1970-01-01T05:00:00Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":1.0},{"id":"3p-5h","window":"5h","remaining_fraction":0.75}]}]}}}"#;
+        let p = agy(sample, 42).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str(), p.maker.as_str(), p.seen), ("agy", "Antigravity", "Antigravity", 42));
+        assert_eq!(p.windows.len(), 4);
+        assert!((p.windows[0].used - 34.0).abs() < 0.01 && p.windows[0].label.is_empty() && p.windows[0].resets_at == DAY && p.windows[0].length == 7 * DAY);
+        assert!((p.windows[1].used - 8.0).abs() < 0.01 && p.windows[1].label.is_empty() && p.windows[1].resets_at == 18000 && p.windows[1].length == 18000);
+        assert_eq!(p.windows[2].label, "Claude/GPT 7d");
+        assert_eq!(p.windows[3].label, "Claude/GPT 5h");
+        assert!((p.windows[3].used - 25.0).abs() < 0.01);
+        assert_eq!(agy("{}", 0), None);
     }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},

@@ -54,6 +54,14 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
+            if !st.cfg.bar.folders.is_empty() {
+                v.push(None);
+                for f in &st.cfg.bar.folders {
+                    let has = f.apps.iter().any(|x| x == id);
+                    let label = if has { tr("Remove from {}").replace("{}", &f.name) } else { tr("Add to {}").replace("{}", &f.name) };
+                    v.push(i(if has { g::CHECK } else { g::FOLDER }, &label, Act::FolderToggleApp(f.id.clone(), id.clone())));
+                }
+            }
             if open {
                 v.push(None);
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
@@ -70,6 +78,14 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
+            if !st.cfg.bar.folders.is_empty() {
+                v.push(None);
+                for f in &st.cfg.bar.folders {
+                    let has = f.apps.iter().any(|x| x == id);
+                    let label = if has { tr("Remove from {}").replace("{}", &f.name) } else { tr("Add to {}").replace("{}", &f.name) };
+                    v.push(i(if has { g::CHECK } else { g::FOLDER }, &label, Act::FolderToggleApp(f.id.clone(), id.clone())));
+                }
+            }
             if !gone.is_empty() {
                 v.push(None);
                 v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));
@@ -115,6 +131,29 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 rows.push(bad(g::STOP, tr("End task"), Act::EndProcess(*pid)));
             }
             rows
+        }
+        Menu::Keyboard => st
+            .keyboard
+            .layouts
+            .iter()
+            .map(|l| {
+                let active = l.hkl == st.keyboard.current;
+                i(if active { g::CHECK } else { g::KEYBOARD }, &format!("{}  {}", l.code, l.name), Act::SetKeyboard(l.hkl))
+            })
+            .collect(),
+        Menu::Folder(fid) => {
+            let key = smooth_core::config::folder_key(fid);
+            let on_bar = st.pins().iter().any(|x| x == &key);
+            let on_start = st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins()).iter().any(|x| x == &key);
+            vec![
+                i(g::FOLDER, tr("Open"), Act::Toggle(What::Folder(fid.clone()))),
+                i(g::EDIT, tr("Rename"), Act::FolderEditName(fid.clone())),
+                None,
+                i(if on_bar { g::UNPIN } else { g::PIN }, if on_bar { tr("Unpin from the bar") } else { tr("Pin to the bar") }, Act::FolderPinBar(fid.clone(), !on_bar)),
+                i(if on_start { g::UNPIN } else { g::PIN }, if on_start { tr("Unpin from Start") } else { tr("Pin to Start") }, Act::FolderPinStart(fid.clone(), !on_start)),
+                None,
+                bad(g::DELETE, tr("Delete folder"), Act::FolderDelete(fid.clone())),
+            ]
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };

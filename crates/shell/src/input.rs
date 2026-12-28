@@ -38,6 +38,13 @@ pub enum Grab {
     Text(Field, Slot),
     /// An app being moved along the bar.
     App(String, isize),
+    /// An app or folder tile being dragged in the Start menu.
+    StartApp(String),
+    /// An app tile being reordered inside an open folder popup.
+    FolderApp {
+        fid: String,
+        id: String,
+    },
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
@@ -142,6 +149,22 @@ impl App {
                         self.grab = Grab::Island(i);
                         self.drag_island(n, i, x);
                     }
+                    (Slot::Pop, Some(key)) if far > APP_DRAG && matches!(self.panel(), Some(What::Start)) => {
+                        let place = *place;
+                        self.hide_tip();
+                        self.feel(n, Slot::Pop, place, None);
+                        self.grab = Grab::StartApp(key);
+                        self.drag_start_app(n, x, y);
+                    }
+                    (Slot::Pop, Some(key)) if far > APP_DRAG => {
+                        if let Some(What::Folder(fid)) = self.panel().cloned() {
+                            let place = *place;
+                            self.hide_tip();
+                            self.feel(n, Slot::Pop, place, None);
+                            self.grab = Grab::FolderApp { fid, id: key };
+                            self.drag_folder_app(n, x, y);
+                        }
+                    }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
                         let Some((Act::Window(win), r)) = self.screens[n].spot(Slot::Pop, place).map(|(s, r)| (s.act.clone(), r)) else { return };
@@ -167,6 +190,8 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
+            Grab::StartApp(..) => self.drag_start_app(n, x, y),
+            Grab::FolderApp { .. } => self.drag_folder_app(n, x, y),
             Grab::Island(i) => {
                 let i = *i;
                 self.drag_island(n, i, x);
@@ -466,6 +491,8 @@ impl App {
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::StartApp(id) => self.drop_start_app(n, &id),
+            Grab::FolderApp { fid, id } => self.drop_folder_app(n, &fid, &id, x, y),
             Grab::Island(..) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
@@ -480,6 +507,9 @@ impl App {
     }
     /// The button was released where we could not see it.
     pub fn let_go(&mut self) {
+        if self.st.folder_drop.take().is_some() || self.st.folder_out.take().is_some() || self.st.drag_icon.take().is_some() || self.st.bar_insert_at.take().is_some() {
+            self.dirty |= topic::VIEW;
+        }
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -493,6 +523,9 @@ impl App {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
                 }
+            }
+            Grab::StartApp(..) | Grab::FolderApp { .. } => {
+                self.dirty |= topic::VIEW;
             }
             Grab::Island(..) => {
                 self.shown.held = None;
@@ -559,9 +592,20 @@ impl App {
             s.page.held = Some(id.clone());
             s.page.carry(&id, x - s.rect.x, scale)
         });
-        // The others make room.
+        // Check if dragging a regular app right onto the center of another icon (create/add to folder).
         let Some(s) = self.screens[n].surface(Slot::Bar(Island::Apps)) else { return };
         let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
+        let is_folder = smooth_core::config::folder_id(&id).is_some();
+        let merge_target =
+            if !is_folder { centres.iter().filter(|c| c.0 != id).min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).filter(|c| (c.1 - x).abs() < 12.0).map(|c| c.0.clone()) } else { None };
+        if merge_target != self.st.folder_drop {
+            self.st.folder_drop = merge_target.clone();
+            self.dirty |= topic::VIEW;
+        }
+        if merge_target.is_some() {
+            return;
+        }
+        // Otherwise, the others make room to reorder.
         let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
         let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
         if to != from {
@@ -572,13 +616,170 @@ impl App {
             }
         }
     }
-    fn drop_app(&mut self, n: usize, _id: &str) {
+    fn drop_app(&mut self, n: usize, id: &str) {
+        let target = self.st.folder_drop.take();
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
+        if let Some(onto) = target {
+            let monitor = self.screens[n].m.id;
+            self.folder_merge(id, &onto, true, monitor);
+            return;
+        }
         self.dirty |= topic::APPS;
         let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
         }
+    }
+    fn drag_start_app(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::StartApp(id) = &self.grab else { return };
+        if smooth_core::config::folder_id(id).is_some() {
+            return;
+        }
+        let id = id.clone();
+        let target = self.screens[n].surface(Slot::Pop).and_then(|s| {
+            let (lx, ly) = (x - s.rect.x, y - s.rect.y);
+            s.page.out.spots.iter().find_map(|p| {
+                let d = p.drag.as_ref()?;
+                (d != &id && p.r.contains(lx, ly)).then(|| d.clone())
+            })
+        });
+        if target != self.st.folder_drop {
+            self.st.folder_drop = target;
+            self.dirty |= topic::VIEW;
+        }
+    }
+    fn drop_start_app(&mut self, n: usize, id: &str) {
+        let target = self.st.folder_drop.take();
+        if let Some(onto) = target {
+            let monitor = self.screens[n].m.id;
+            self.folder_merge(id, &onto, false, monitor);
+        } else {
+            self.dirty |= topic::VIEW;
+        }
+    }
+    fn drag_folder_app(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::FolderApp { fid, id } = &self.grab else { return };
+        let (fid, id) = (fid.clone(), id.clone());
+        let monitor = self.screens[n].m.id;
+        self.st.drag_icon = Some((id.clone(), x, y, monitor));
+        self.dirty |= topic::VIEW;
+
+        // Check if dragging over the taskbar apps island to open a responsive insertion gap.
+        let old_gap = self.st.bar_insert_at.filter(|_| self.st.bar_insert_mon == monitor);
+        let new_gap = self.screens[n].surface(Slot::Bar(Island::Apps)).and_then(|s| {
+            let hit = s.rect.inset(-8.0, -18.0).contains(x, y);
+            if !hit {
+                return None;
+            }
+            let centres: Vec<f32> = s.page.out.spots.iter().filter(|p| p.drag.is_some()).map(|p| p.r.cx() + s.rect.x).collect();
+            let slot_half = crate::views::bar::SLOT * 0.5;
+            let idx = centres
+                .iter()
+                .enumerate()
+                .filter(|(i, cx)| {
+                    let base_cx = match old_gap {
+                        Some(g) if *i >= g => **cx - slot_half,
+                        Some(_) => **cx + slot_half,
+                        None => **cx,
+                    };
+                    base_cx < x
+                })
+                .count();
+            Some(idx)
+        });
+        if new_gap != old_gap {
+            self.st.bar_insert_at = new_gap;
+            self.st.bar_insert_mon = monitor;
+            self.dirty |= topic::VIEW;
+        }
+        if new_gap.is_some() {
+            self.st.folder_out = None;
+            self.st.folder_drop = None;
+            return;
+        }
+
+        let outside = self.screens[n].surface(Slot::Pop).is_none_or(|s| !s.rect.inset(-4.0, -4.0).contains(x, y));
+        let out_now = outside.then(|| id.clone());
+        if out_now != self.st.folder_out {
+            self.st.folder_out = out_now;
+            self.dirty |= topic::VIEW;
+        }
+        if outside {
+            if self.st.folder_drop.take().is_some() {
+                self.dirty |= topic::VIEW;
+            }
+            return;
+        }
+        let target = self.screens[n].surface(Slot::Pop).and_then(|s| {
+            let (lx, ly) = (x - s.rect.x, y - s.rect.y);
+            s.page.out.spots.iter().find_map(|p| {
+                let d = p.drag.as_ref()?;
+                (d != &id && p.r.contains(lx, ly)).then(|| d.clone())
+            })
+        });
+        if let Some(onto) = &target {
+            if let Some(folder) = self.st.cfg.bar.folders.iter_mut().find(|f| f.id == fid) {
+                if let (Some(a), Some(b)) = (folder.apps.iter().position(|x| x == &id), folder.apps.iter().position(|x| x == onto)) {
+                    if a != b {
+                        move_item(&mut folder.apps, a, b);
+                        self.dirty |= topic::APPS | topic::VIEW;
+                    }
+                }
+            }
+        }
+        if target != self.st.folder_drop {
+            self.st.folder_drop = target;
+            self.dirty |= topic::VIEW;
+        }
+    }
+    fn drop_folder_app(&mut self, n: usize, fid: &str, id: &str, x: f32, y: f32) {
+        self.st.folder_drop = None;
+        self.st.folder_out = None;
+        self.st.drag_icon = None;
+        let insert_at = self.st.bar_insert_at.take();
+        if let Some(idx) = insert_at {
+            let monitor = self.screens[n].m.id;
+            let tasks = self.st.tasks_on(monitor);
+            let before_id = tasks.get(idx).map(|t| t.id.clone());
+            let (fid_s, id_s) = (fid.to_string(), id.to_string());
+            let mut pins = self.st.pins().to_vec();
+            pins.retain(|p| p != &id_s);
+            let pin_pos = before_id.as_ref().and_then(|bid| pins.iter().position(|p| p == bid)).unwrap_or(pins.len());
+            pins.insert(pin_pos, id_s.clone());
+            self.set(|c| {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid_s) {
+                    f.apps.retain(|a| a != &id_s);
+                }
+                c.bar.pins = Some(pins);
+            });
+            self.st.order.retain(|o| o != &id_s);
+            let ord_pos = before_id.as_ref().and_then(|bid| self.st.order.iter().position(|o| o == bid)).unwrap_or(self.st.order.len());
+            self.st.order.insert(ord_pos, id_s);
+            self.windows();
+            self.dirty |= topic::APPS | topic::VIEW;
+            return;
+        }
+        let outside = self.screens[n].surface(Slot::Pop).is_none_or(|s| !s.rect.inset(-4.0, -4.0).contains(x, y));
+        if outside {
+            let (fid_s, id_s) = (fid.to_string(), id.to_string());
+            self.set(|c| {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid_s) {
+                    f.apps.retain(|a| a != &id_s);
+                }
+            });
+            self.dirty |= topic::APPS | topic::VIEW;
+            return;
+        }
+        let updated = self.st.cfg.bar.folders.iter().find(|f| f.id == fid).map(|f| f.apps.clone());
+        if let Some(apps) = updated {
+            let fid = fid.to_string();
+            self.set(|c| {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid) {
+                    f.apps = apps;
+                }
+            });
+        }
+        self.dirty |= topic::APPS | topic::VIEW;
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((i, x));

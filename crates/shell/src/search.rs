@@ -105,11 +105,23 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
+    if let Some((copy, display)) = smooth_core::convert::eval(q) {
+        v.push(hit(&display, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(copy), 995));
+    }
     let words: Vec<&str> = q.split_whitespace().collect();
     if words.len() > 1 && ["timer", "minutnik"].contains(&words[0].to_lowercase().as_str()) {
         if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
+    }
+    if words.len() > 1 && ["focus", "foco"].contains(&words[0].to_lowercase().as_str()) {
+        if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
+            v.push(hit(&format!("{} {}", tr("Focus"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::FOCUS), tr("Command"), Act::FocusFor(s), 990));
+        }
+    }
+    if ["storage", "armazenamento", "disk", "disco"].contains(&q.trim().to_lowercase().as_str()) {
+        let own = std::env::var("SystemDrive").ok().and_then(|d| d.chars().next()).unwrap_or('C');
+        v.push(hit(tr("Storage map"), "", IconRef::Glyph(g::DISK), tr("Command"), Act::Storage(own, format!("{own}:\\")), 980));
     }
     if let Some((name, url)) = search::shortcut(q) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));

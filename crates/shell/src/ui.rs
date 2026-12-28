@@ -135,6 +135,9 @@ pub struct Sprite {
 #[derive(Clone)]
 pub enum Drawn {
     Icon(Rc<Bitmap>, f32),
+    Tile(Box<Drawn>, Color, Color, f32),
+    Badged(Box<Drawn>, Rc<Bitmap>),
+    Folder(Vec<Option<Rc<Bitmap>>>),
     /// Name to take a letter from while there is no icon.
     Letter(String),
     Dot(Color),
@@ -145,6 +148,16 @@ impl PartialEq for Drawn {
     fn eq(&self, o: &Self) -> bool {
         match (self, o) {
             (Drawn::Icon(a, x), Drawn::Icon(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Drawn::Tile(a, ta, ba, pa), Drawn::Tile(b, tb, bb, pb)) => a == b && ta == tb && ba == bb && pa == pb,
+            (Drawn::Badged(a, ba), Drawn::Badged(b, bb)) => a == b && Rc::ptr_eq(ba, bb),
+            (Drawn::Folder(a), Drawn::Folder(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| match (x, y) {
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    })
+            }
             (Drawn::Letter(a), Drawn::Letter(b)) => a == b,
             (Drawn::Dot(a), Drawn::Dot(b)) => a == b,
             (Drawn::Mark, Drawn::Mark) => true,
@@ -387,9 +400,125 @@ pub fn letter(p: &Painter, c: &Palette, name: &str, r: Rect) {
     p.text(&l, r, Ui::style(r.h * 0.5, 600, c.dim, Align::Center));
 }
 
+/// Curated Apple-HIG-style squircle tile gradient (top, bottom) and inner padding fraction for taskbar icons.
+pub fn app_tile(id: &str, name: &str, dark: bool) -> (Color, Color, f32) {
+    use smooth_core::color::rgb;
+    let key = format!("{id} {name}").to_ascii_lowercase();
+    if key.contains("claude") {
+        (rgb(0xd97757), rgb(0xc86443), 0.0)
+    } else if key.contains("whatsapp") {
+        (rgb(0x25d366), rgb(0x17a84e), 0.0)
+    } else if key.contains("premiere") || key.contains("after effects") || key.contains("aftereffects") || key.contains("photoshop") || key.contains("illustrator") {
+        (rgb(0x13135e), rgb(0x080838), 0.0)
+    } else if key.contains("spotify") {
+        (rgb(0x202421), rgb(0x101211), 0.14)
+    } else if key.contains("discord") {
+        (rgb(0x2b2e43), rgb(0x171926), 0.13)
+    } else if key.contains("chatgpt") || key.contains("codex") || key.contains("openai") {
+        (rgb(0x22242a), rgb(0x121317), 0.16)
+    } else if key.contains("antigravity") {
+        (rgb(0x1d2233), rgb(0x10131d), 0.15)
+    } else if key.contains("edge") || key.contains("msedge") {
+        (rgb(0xf4f8fc), rgb(0xdbe5f1), 0.14)
+    } else if key.contains("powershell") || key.contains("terminal") {
+        (rgb(0x2472e6), rgb(0x0d3c88), 0.14)
+    } else if key.contains("explorer") {
+        (rgb(0xf6f8fb), rgb(0xe1e7ef), 0.14)
+    } else if key.contains("settings") || key.contains("immersivecontrolpanel") {
+        (rgb(0x555a66), rgb(0x2e323b), 0.14)
+    } else if dark {
+        (rgb(0x2a2e38), rgb(0x181a20), 0.14)
+    } else {
+        (rgb(0xffffff), rgb(0xe8ecf2), 0.14)
+    }
+}
+
+/// Draws a smooth 3D Liquid-Glass-inspired squircle tile matching modern macOS HIG app icons.
+pub fn draw_tile(p: &Painter, r: Rect, top: Color, bot: Color, pad: f32, draw_inner: impl FnOnce(Rect, f32)) {
+    let rad = (r.h * 0.24).max(4.0);
+    let drop = (r.h * 0.035).max(0.8);
+
+    // 1. Single soft contact shadow for physical elevation.
+    p.fill(r.offset(0.0, drop), rad, Color::BLACK.alpha(0.24));
+
+    // 2. Rich curved base gradient.
+    p.fill_gradient(r, rad, &[(0.0, top), (0.5, top.mix(bot, 0.5)), (1.0, bot)], false);
+
+    // 3. App glyph inside the glass layer.
+    let inset = r.h * pad;
+    let inside = if inset > 0.0 { r.inset(inset, inset) } else { r };
+    draw_inner(inside, rad);
+
+    // 4. Full-height glossy Liquid Glass dome sheen (top white) and convex cushion shadow (bottom dark).
+    // Uses the exact same rect & radius so corners are perfectly anti-aliased with no seams.
+    p.fill_gradient(r, rad, &[(0.0, Color::WHITE.alpha(0.22)), (0.38, Color::WHITE.alpha(0.03)), (0.68, Color::BLACK.alpha(0.0)), (1.0, Color::BLACK.alpha(0.22))], false);
+
+    // 5. Single clean anti-aliased glass rim (no colliding double strokes or abrupt line caps).
+    p.stroke(r, rad, 1.0, Color::WHITE.alpha(0.24));
+}
+
+/// Renders a frosted glass folder tile with a crisp 2×2 mini-grid of up to 4 app icons.
+pub fn draw_folder_icon(ui: &mut Ui, r: Rect, apps: &[String]) {
+    let c = ui.c;
+    let rad = (r.h * 0.24).max(4.0);
+    let bg_top = if c.dark { Color::WHITE.alpha(0.18) } else { Color::WHITE.alpha(0.82) };
+    let bg_bot = if c.dark { Color::WHITE.alpha(0.08) } else { smooth_core::color::rgb(0xdce2ec).alpha(0.75) };
+    ui.p.fill_gradient(r, rad, &[(0.0, bg_top), (1.0, bg_bot)], false);
+    ui.p.stroke(r, rad, 1.0, if c.dark { Color::WHITE.alpha(0.24) } else { Color::BLACK.alpha(0.10) });
+    if apps.is_empty() {
+        ui.p.icon(g::FOLDER, r, (r.h * 0.48).max(12.0), c.dim);
+        return;
+    }
+    let inner = r.inset(r.h * 0.14, r.h * 0.14);
+    let gap = (r.h * 0.06).max(1.5);
+    let cell = (inner.w - gap) / 2.0;
+    for (i, id) in apps.iter().take(4).enumerate() {
+        let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+        let cr = rect(inner.x + col * (cell + gap), inner.y + row * (cell + gap), cell, cell);
+        let key = ui.st.cfg.bar.icons.get(id).map_or(id.as_str(), |s| s.as_str());
+        match ui.st.icon(key) {
+            Some(b) => ui.p.image_fit(&b, cr, 1.0),
+            None => ui.p.fill(cr, (cell * 0.28).max(2.0), c.accent.alpha(0.55)),
+        }
+    }
+}
+
 pub fn draw_sprite(p: &Painter, c: &Palette, d: &Drawn, r: Rect) {
     match d {
         Drawn::Icon(b, o) => p.image_fit(b, r, *o),
+        Drawn::Tile(inner, top, bot, pad) => {
+            draw_tile(p, r, *top, *bot, *pad, |inside, rad| match inner.as_ref() {
+                Drawn::Icon(b, o) if *pad == 0.0 => p.image(b, inside, rad, *o),
+                _ => draw_sprite(p, c, inner, inside),
+            });
+        }
+        Drawn::Badged(inner, b) => {
+            draw_sprite(p, c, inner, r);
+            let s = (r.h * 0.52).clamp(11.0, 16.0);
+            p.image_fit(b, rect(r.right() - s + 2.0, r.bottom() - s + 2.0, s, s), 1.0);
+        }
+        Drawn::Folder(icons) => {
+            let rad = (r.h * 0.24).max(4.0);
+            let bg_top = if c.dark { Color::WHITE.alpha(0.18) } else { Color::WHITE.alpha(0.82) };
+            let bg_bot = if c.dark { Color::WHITE.alpha(0.08) } else { smooth_core::color::rgb(0xdce2ec).alpha(0.75) };
+            p.fill_gradient(r, rad, &[(0.0, bg_top), (1.0, bg_bot)], false);
+            p.stroke(r, rad, 1.0, if c.dark { Color::WHITE.alpha(0.24) } else { Color::BLACK.alpha(0.10) });
+            if icons.is_empty() {
+                p.icon(g::FOLDER, r, (r.h * 0.48).max(12.0), c.dim);
+            } else {
+                let inner = r.inset(r.h * 0.14, r.h * 0.14);
+                let gap = (r.h * 0.06).max(1.5);
+                let cell = (inner.w - gap) / 2.0;
+                for (i, icon) in icons.iter().take(4).enumerate() {
+                    let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+                    let cr = rect(inner.x + col * (cell + gap), inner.y + row * (cell + gap), cell, cell);
+                    match icon {
+                        Some(b) => p.image_fit(b, cr, 1.0),
+                        None => p.fill(cr, (cell * 0.28).max(2.0), c.accent.alpha(0.55)),
+                    }
+                }
+            }
+        }
         Drawn::Letter(n) => letter(p, c, n, r),
         Drawn::Dot(col) => p.fill(r, r.h / 2.0, *col),
         // Four drops around a point.

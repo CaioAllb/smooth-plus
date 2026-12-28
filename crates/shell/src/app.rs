@@ -83,6 +83,10 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Check the active window's keyboard layout.
+    Keyboard,
+    /// Refresh declarative custom JSON metric widgets.
+    Widgets,
 }
 
 struct TrayMenu {
@@ -324,7 +328,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look, Tick::Keyboard, Tick::Widgets] {
             a.at(t, now);
         }
         a.arrived();
@@ -485,12 +489,12 @@ impl App {
         if let Some(left) = running {
             let ms = left.subsec_millis() as u64 + 2;
             self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
-        } else if home && playing {
+        } else if playing && (home || self.st.cfg.home.lyrics) {
             self.after(Tick::Second, 1000);
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until), self.st.bt_toast.as_ref().map(|t| t.2)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -522,7 +526,8 @@ impl App {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
                 }
-                self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+                let media = self.st.cfg.home.lyrics || self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home);
+                self.dirty |= topic::TIMER | if media { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
                 let top = match self.shown.panel.as_ref().map(|p| &p.what) {
@@ -542,6 +547,9 @@ impl App {
                     if self.soft && self.panel() == Some(&What::Code) {
                         self.close(false);
                     }
+                }
+                if self.st.bt_toast.as_ref().is_some_and(|t| t.2 <= now) {
+                    self.st.bt_toast = None;
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
@@ -661,6 +669,17 @@ impl App {
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::Keyboard => {
+                self.refresh_keyboard();
+                self.after(Tick::Keyboard, 1000);
+            }
+            Tick::Widgets => {
+                let shown = self.st.cfg.bar.order.contains(&Island::Widgets) || self.panel() == Some(&What::Widget(Island::Widgets));
+                if shown && !self.st.cfg.widgets.is_empty() {
+                    jobs::widgets(&self.link, self.st.cfg.widgets.clone());
+                }
+                self.after(Tick::Widgets, 300_000);
+            }
         }
     }
 
@@ -857,6 +876,15 @@ impl App {
                     }
                     None => st.cover = None,
                 }
+                if let Some(tr) = &t {
+                    let changed = st.lyrics.as_ref().is_none_or(|(ti, ar, _)| ti != &tr.title || ar != &tr.artist);
+                    if st.cfg.home.lyrics && changed && !tr.title.is_empty() && !tr.artist.is_empty() {
+                        st.lyrics = Some((tr.title.clone(), tr.artist.clone(), vec![]));
+                        jobs::lyrics(&self.link, tr.title.clone(), tr.artist.clone(), tr.duration);
+                    }
+                } else {
+                    st.lyrics = None;
+                }
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
@@ -875,6 +903,12 @@ impl App {
                 }
             }
             Msg::Net(n) => {
+                if st.cfg.alerts.bt_battery && !st.net.devices.is_empty() {
+                    if let Some(dev) = n.devices.iter().find(|d| d.connected && st.net.devices.iter().any(|old| old.name == d.name && !old.connected)) {
+                        st.bt_toast = Some((dev.name.clone(), dev.battery, Instant::now() + Duration::from_secs(5)));
+                        self.dirty |= topic::PILL;
+                    }
+                }
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
@@ -893,7 +927,10 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
-            Msg::Windows(wins::Change::Foreground) => self.tray_foreground(false),
+            Msg::Windows(wins::Change::Foreground) => {
+                self.tray_foreground(false);
+                self.refresh_keyboard();
+            }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Taskbar) => {
                 if !self.run.trial {
@@ -1018,6 +1055,26 @@ impl App {
                 }
                 self.limits();
             }
+            Msg::Lyrics(title, artist, lines) => {
+                if st.track.as_ref().is_some_and(|t| t.title == title && t.artist == artist) {
+                    st.lyrics = Some((title, artist, lines));
+                    self.dirty |= topic::MEDIA;
+                }
+            }
+            Msg::Widgets(w) => {
+                if st.widgets != w {
+                    st.widgets = w;
+                    self.dirty |= topic::WIDGETS;
+                }
+            }
+            Msg::Storage(m) => {
+                if st.storage.letter == m.letter && st.storage.path == m.path {
+                    st.storage.chosen = None;
+                    st.storage.map = Some(m);
+                    self.dirty |= topic::STORAGE;
+                }
+            }
+            Msg::Recycled(path, done) => self.recycled(path, done),
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
                 if st.update.busy() {
@@ -1294,6 +1351,7 @@ impl App {
             self.dirty |= topic::APPS;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        st.badges.retain(|h, _| wins::exists(*h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.activated();
         if let Some(p) = &self.passing {
@@ -1562,6 +1620,7 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::Widgets) => self.after(Tick::Widgets, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
@@ -1578,6 +1637,10 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }
+            What::Folder(fid) => {
+                let name = self.st.cfg.bar.folders.iter().find(|f| &f.id == fid).map(|f| f.name.as_str()).unwrap_or("");
+                self.st.drafts.insert(Field::FolderName, TextBox::new(name));
+            }
             _ => {}
         }
     }
@@ -1587,6 +1650,9 @@ impl App {
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
+        if let (What::Folder(ref fid), Some(Field::FolderName)) = (&p.what, self.st.field) {
+            self.rename_folder(fid);
+        }
         self.commit_field();
         self.set_field(None);
         self.forget_password();
@@ -1656,7 +1722,7 @@ impl App {
         self.dirty |= topic::NOTES;
     }
     pub fn quiet(&self) -> bool {
-        self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
+        self.st.quiet()
     }
     /// Let the pill say something.
     pub fn toast(&mut self, n: notify::Note) {
@@ -1724,6 +1790,26 @@ impl App {
         self.cancel(Tick::TrayMenu);
     }
 
+    /// The last active window that is not Smooth itself.
+    pub fn keyboard_target(&mut self) -> isize {
+        let front = wins::foreground();
+        if front != 0 && wins::pid(util::hwnd(front)) != std::process::id() {
+            self.st.last_hwnd = front;
+        } else if self.st.last_hwnd != 0 && !wins::exists(self.st.last_hwnd) {
+            self.st.last_hwnd = 0;
+        }
+        self.st.last_hwnd
+    }
+
+    pub fn refresh_keyboard(&mut self) {
+        let target = self.keyboard_target();
+        let next = os::kbd::read(target);
+        if next != self.st.keyboard {
+            self.st.keyboard = next;
+            self.dirty |= topic::KBD;
+        }
+    }
+
     fn tray_foreground(&mut self, settled: bool) {
         let Some(menu) = &mut self.tray_menu else { return };
         let front = wins::foreground();
@@ -1765,6 +1851,13 @@ impl App {
                 drop(icons);
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
+            }
+            tray::Event::Badge { hwnd, image } => {
+                match image {
+                    Some(p) => self.st.badges.insert(hwnd, Bitmap::new(p.w, p.h, p.bgra.clone())),
+                    None => self.st.badges.remove(&hwnd),
+                };
+                self.dirty |= topic::APPS;
             }
             tray::Event::Balloon { hwnd, title, body } => {
                 let exe = self.st.tray.iter().find(|i| i.hwnd == hwnd).and_then(|i| util::process_path(tray::owner_pid(i))).unwrap_or_default();
@@ -1913,7 +2006,30 @@ impl App {
         }
         let len = smooth_core::date::exact(t.total);
         self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
-        self.dirty |= topic::TIMER;
+        self.dirty |= topic::TIMER | topic::APPS;
+    }
+
+    fn recycled(&mut self, path: String, done: std::result::Result<bool, String>) {
+        let name = crate::views::storage::name(&path).to_string();
+        match done {
+            Ok(true) => self.say(tr("In the recycle bin"), &name),
+            Ok(false) => {}
+            Err(e) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
+        }
+        if self.panel() == Some(&What::Storage) && !self.st.storage.path.is_empty() {
+            let (letter, cur) = (self.st.storage.letter, self.st.storage.path.clone());
+            let area = self
+                .shown
+                .panel
+                .as_ref()
+                .and_then(|p| self.screens.iter().find(|s| s.m.id == p.monitor))
+                .map(|s| crate::views::storage::map_area(s.ctx))
+                .unwrap_or(smooth_core::rect(0.0, 0.0, 800.0, 500.0));
+            self.st.storage.map = None;
+            self.st.storage.chosen = None;
+            self.dirty |= topic::STORAGE;
+            crate::jobs::scan_storage(&self.link, letter, cur, area);
+        }
     }
 
     // Settings and files.

@@ -44,6 +44,9 @@ pub enum What {
     Menu(Menu),
     Tip(String),
     Settings(Page),
+    Storage,
+    Folder(String),
+    DragIcon(String),
     Welcome(u8),
 }
 
@@ -69,6 +72,8 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    Keyboard,
+    Folder(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +119,7 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    FolderName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +171,7 @@ pub enum Act {
     Media(os::media::Cmd),
     Timer(i64),
     Focus,
+    FocusFor(i64),
     TimerPause,
     TimerStop,
     Tab(Tab),
@@ -179,6 +186,7 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
+    TodoClear,
     NoteOpen(u32),
     /// Show a thread of T3 Code.
     Agent(String),
@@ -209,6 +217,15 @@ pub enum Act {
     ScreenDay(i64),
     Url(String),
     Reveal(String),
+    Storage(char, String),
+    StorageChoose(String),
+    Recycle(String),
+    FolderNew,
+    FolderDelete(String),
+    FolderToggleApp(String, String),
+    FolderPinBar(String, bool),
+    FolderPinStart(String, bool),
+    FolderEditName(String),
     Copy(String),
     Town(Town),
     Set(Change),
@@ -220,6 +237,8 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    NextKeyboard,
+    SetKeyboard(isize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,13 +345,31 @@ pub enum Pill {
     Toast,
     Shot,
     Code,
+    Bluetooth,
     Timer,
     Media,
     Next(usize),
     Idle,
 }
 
+#[derive(Clone, Debug)]
+pub struct StorageMap {
+    pub letter: char,
+    pub path: String,
+    pub size: u64,
+    pub blocks: Vec<smooth_core::storage::Block>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StorageState {
+    pub letter: char,
+    pub path: String,
+    pub chosen: Option<String>,
+    pub map: Option<StorageMap>,
+}
+
 pub struct State {
+    pub storage: StorageState,
     pub cfg: Config,
     pub look: os::util::SystemLook,
     pub pal: Palette,
@@ -349,6 +386,7 @@ pub struct State {
     pub names: HashMap<String, String>,
     pub active: isize,
     pub attention: HashSet<isize>,
+    pub badges: HashMap<isize, Rc<Bitmap>>,
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
@@ -369,6 +407,8 @@ pub struct State {
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
+    pub keyboard: os::kbd::Keyboard,
+    pub last_hwnd: isize,
 
     pub stats: os::stats::Stats,
     pub cpu: VecDeque<f32>,
@@ -383,6 +423,10 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    pub bt_toast: Option<(String, Option<u8>, Instant)>,
+    pub lyrics: Option<(String, String, Vec<smooth_core::lyrics::Line>)>,
+    /// Loaded declarative custom widgets: (name, formatted_value, link).
+    pub widgets: Vec<(String, String, String)>,
     pub tray: Vec<os::tray::Icon>,
 
     pub weather: Option<Weather>,
@@ -421,6 +465,15 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    /// Icon id currently targeted by a drag-to-folder or folder-reorder gesture.
+    pub folder_drop: Option<String>,
+    /// App id inside an open folder currently dragged outside the folder bounds (will be removed on drop).
+    pub folder_out: Option<String>,
+    /// Floating app icon following the cursor during a drag (app_id, x, y, monitor).
+    pub drag_icon: Option<(String, f32, f32, isize)>,
+    /// Insertion gap index in `tasks_on(bar_insert_mon)` while dragging an app over the taskbar.
+    pub bar_insert_at: Option<usize>,
+    pub bar_insert_mon: isize,
 }
 
 impl State {
@@ -440,6 +493,8 @@ impl State {
             names: Default::default(),
             active: 0,
             attention: Default::default(),
+            badges: Default::default(),
+            storage: Default::default(),
             agents: None,
             tasks: vec![],
             order: vec![],
@@ -459,6 +514,8 @@ impl State {
             mode: None,
             plans: vec![],
             in_use: Default::default(),
+            keyboard: Default::default(),
+            last_hwnd: 0,
             stats: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
@@ -469,6 +526,9 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
+            bt_toast: None,
+            lyrics: None,
+            widgets: vec![],
             tray: vec![],
             weather: None,
             towns: vec![],
@@ -501,6 +561,11 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            folder_drop: None,
+            folder_out: None,
+            drag_icon: None,
+            bar_insert_at: None,
+            bar_insert_mon: 0,
         }
     }
     pub fn today(&self) -> Date {
@@ -545,6 +610,9 @@ impl State {
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
     pub fn app_name(&self, id: &str) -> String {
+        if let Some(fid) = smooth_core::config::folder_id(id) {
+            return self.cfg.bar.folders.iter().find(|f| f.id == fid).map(|f| f.name.clone()).unwrap_or_else(|| smooth_core::i18n::tr("Folder").into());
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
@@ -591,6 +659,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.cfg.alerts.bt_battery && self.bt_toast.as_ref().is_some_and(|t| t.2 > now) {
+            Pill::Bluetooth
         } else if self.timer.is_some() {
             Pill::Timer
         } else if self.track.as_ref().is_some_and(|t| t.playing) {
@@ -622,6 +692,17 @@ impl State {
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
+    }
+    /// Whether notifications and app badges should stay quiet (Do Not Disturb or active Focus timer).
+    pub fn quiet(&self) -> bool {
+        self.cfg.alerts.do_not_disturb || self.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
+    }
+    /// Notification badge overlay for an app icon, hidden while Focus or Do Not Disturb is active.
+    pub fn badge(&self, t: &Task) -> Option<&Rc<Bitmap>> {
+        if self.quiet() {
+            return None;
+        }
+        t.windows.iter().find_map(|w| self.badges.get(w))
     }
     /// An event starting within the hour.
     fn next_event(&self) -> Option<usize> {

@@ -105,11 +105,25 @@ pub enum Island {
     ScreenTime,
     Wallpaper,
     Tray,
+    Widgets,
 }
 
 impl Island {
-    pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
+    pub const ALL: &'static [Island] = &[
+        Island::Status,
+        Island::Pill,
+        Island::Apps,
+        Island::Memory,
+        Island::Cpu,
+        Island::Disk,
+        Island::Network,
+        Island::Ai,
+        Island::Github,
+        Island::ScreenTime,
+        Island::Wallpaper,
+        Island::Tray,
+        Island::Widgets,
+    ];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -129,6 +143,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub widgets: Vec<crate::widgets::WidgetCfg>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +181,24 @@ pub struct Look {
     pub album_colour: bool,
 }
 
+pub const FOLDER_PREFIX: &str = "folder:";
+
+pub fn folder_id(id: &str) -> Option<&str> {
+    id.strip_prefix(FOLDER_PREFIX)
+}
+
+pub fn folder_key(id: &str) -> String {
+    format!("{FOLDER_PREFIX}{id}")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppFolder {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
@@ -182,6 +215,7 @@ pub struct Bar {
     /// App icon size in device-independent pixels.
     pub icon_size: f32,
     pub magnify: bool,
+    pub squircle_icons: bool,
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
@@ -190,6 +224,7 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    pub folders: Vec<AppFolder>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
 }
@@ -217,6 +252,7 @@ impl Bar {
 #[serde(default)]
 pub struct Home {
     pub media: bool,
+    pub lyrics: bool,
     pub timer: bool,
     pub stash: bool,
     pub todo: bool,
@@ -247,6 +283,7 @@ pub struct SearchCfg {
 pub struct Alerts {
     pub do_not_disturb: bool,
     pub in_pill: bool,
+    pub bt_battery: bool,
     pub codes: bool,
     pub seconds: u32,
     pub agents: Agents,
@@ -332,6 +369,7 @@ impl Default for Bar {
             reserve_space: true,
             icon_size: 26.0,
             magnify: true,
+            squircle_icons: true,
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
@@ -339,13 +377,14 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            folders: vec![],
             tray_pins: vec![],
         }
     }
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, lyrics: false, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
@@ -360,7 +399,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { do_not_disturb: false, in_pill: true, bt_battery: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -408,6 +447,7 @@ impl Config {
             }
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
+        let widgets: Vec<crate::widgets::WidgetCfg> = t.get("widgets").and_then(|v| v.as_array()).map(|arr| arr.iter().filter_map(|v| v.clone().try_into().ok()).collect()).unwrap_or_default();
         let mut c = Config {
             general: section(&t, "general"),
             look: section(&t, "look"),
@@ -419,6 +459,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            widgets,
         };
         c.repair();
         c
@@ -438,6 +479,7 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.widgets.truncate(crate::widgets::MAX);
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };

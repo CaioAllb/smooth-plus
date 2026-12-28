@@ -2,6 +2,8 @@
 use windows::core::*;
 use windows::Storage::Search::*;
 use windows::Storage::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
@@ -27,6 +29,24 @@ pub fn elsewhere(query: &str, max: usize) -> Vec<Hit> {
         }
     }
     out
+}
+
+/// Moves a file or folder to the Windows Recycle Bin (never permanently deletes).
+pub fn recycle(path: &str) -> Result<bool> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let work = || -> Result<bool> {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_RECYCLEONDELETE)?;
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+            op.DeleteItem(&item, None)?;
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool() && std::fs::symlink_metadata(path).is_err())
+        };
+        let done = work();
+        CoUninitialize();
+        done
+    }
 }
 
 /// What programs keep for themselves, and shortcuts to apps, which are found as apps.

@@ -138,6 +138,7 @@ impl App {
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::FocusFor(s) => self.timer(s, true),
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
                     match t.paused.take() {
@@ -146,12 +147,12 @@ impl App {
                     }
                 }
                 self.cancel(Tick::Second);
-                self.dirty |= topic::TIMER;
+                self.dirty |= topic::TIMER | topic::APPS;
             }
             Act::TimerStop => {
                 self.st.timer = None;
                 self.cancel(Tick::Second);
-                self.dirty |= topic::TIMER;
+                self.dirty |= topic::TIMER | topic::APPS;
             }
 
             Act::Tab(t) => {
@@ -187,6 +188,10 @@ impl App {
                 if i < self.st.todos.len() {
                     self.st.todos.remove(i);
                 }
+                self.todos_changed();
+            }
+            Act::TodoClear => {
+                self.st.todos.clear();
                 self.todos_changed();
             }
             Act::Agent(id) => {
@@ -344,6 +349,114 @@ impl App {
                     util::open(&u);
                 });
             }
+            Act::Storage(letter, path) => {
+                if self.panel() != Some(&What::Storage) {
+                    self.open(What::Storage, Some(at.monitor), None);
+                }
+                let s = &mut self.st.storage;
+                s.letter = letter;
+                s.path = path.clone();
+                s.chosen = None;
+                s.map = None;
+                self.dirty |= topic::STORAGE;
+                let area = self.screen(at.monitor).map(|sc| crate::views::storage::map_area(sc.ctx)).unwrap_or(smooth_core::rect(0.0, 0.0, 800.0, 500.0));
+                crate::jobs::scan_storage(&self.link, letter, path, area);
+            }
+            Act::StorageChoose(path) => {
+                self.st.storage.chosen = Some(path);
+                self.dirty |= topic::STORAGE;
+            }
+            Act::Recycle(path) => {
+                if crate::views::storage::can_go(&path) {
+                    crate::jobs::recycle(&self.link, path);
+                }
+            }
+            Act::FolderNew => {
+                let mut n = self.st.cfg.bar.folders.len() + 1;
+                let id = loop {
+                    let candidate = format!("f{n}");
+                    if !self.st.cfg.bar.folders.iter().any(|f| f.id == candidate) {
+                        break candidate;
+                    }
+                    n += 1;
+                };
+                let name = format!("{} {n}", tr("Folder"));
+                let key = smooth_core::config::folder_key(&id);
+                let mut start_pins = self.st.cfg.bar.start_pins.clone().unwrap_or_else(|| self.st.pins().to_vec());
+                if !start_pins.contains(&key) {
+                    start_pins.push(key);
+                }
+                self.set(|c| {
+                    c.bar.folders.push(smooth_core::config::AppFolder { id: id.clone(), name, apps: vec![] });
+                    c.bar.start_pins = Some(start_pins);
+                });
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::FolderDelete(fid) => {
+                let key = smooth_core::config::folder_key(&fid);
+                self.set(|c| {
+                    c.bar.folders.retain(|f| f.id != fid);
+                    if let Some(p) = &mut c.bar.pins {
+                        p.retain(|x| x != &key);
+                    }
+                    if let Some(p) = &mut c.bar.start_pins {
+                        p.retain(|x| x != &key);
+                    }
+                });
+                if self.panel() == Some(&What::Folder(fid)) {
+                    self.close(false);
+                }
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::FolderToggleApp(fid, app_id) => {
+                self.set(|c| {
+                    if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid) {
+                        if let Some(pos) = f.apps.iter().position(|x| x == &app_id) {
+                            f.apps.remove(pos);
+                        } else {
+                            f.apps.push(app_id);
+                        }
+                    }
+                });
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::FolderPinBar(fid, on) => {
+                let key = smooth_core::config::folder_key(&fid);
+                let mut pins = self.st.pins().to_vec();
+                if on {
+                    if !pins.contains(&key) {
+                        pins.push(key);
+                    }
+                } else {
+                    pins.retain(|x| x != &key);
+                }
+                self.set(|c| c.bar.pins = Some(pins));
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::FolderPinStart(fid, on) => {
+                let key = smooth_core::config::folder_key(&fid);
+                let mut pins = self.st.cfg.bar.start_pins.clone().unwrap_or_else(|| self.st.pins().to_vec());
+                if on {
+                    if !pins.contains(&key) {
+                        pins.push(key);
+                    }
+                } else {
+                    pins.retain(|x| x != &key);
+                }
+                self.set(|c| c.bar.start_pins = Some(pins));
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
+            Act::FolderEditName(fid) => {
+                let name = self.st.cfg.bar.folders.iter().find(|f| f.id == fid).map(|f| f.name.clone()).unwrap_or_default();
+                if self.panel() != Some(&What::Folder(fid.clone())) {
+                    self.open(What::Folder(fid), Some(at.monitor), Some(at.from));
+                }
+                let mut tb = TextBox::new(&name);
+                tb.select_all();
+                self.st.drafts.insert(Field::FolderName, tb);
+                self.set_field(Some(Field::FolderName));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
             Act::Reveal(p) => {
                 self.expect();
                 self.close(false);
@@ -401,6 +514,19 @@ impl App {
                     util::run("explorer.exe", "", false);
                 }
             }),
+            Act::NextKeyboard => {
+                if let Some(hkl) = self.st.keyboard.next() {
+                    self.act(Act::SetKeyboard(hkl), at);
+                }
+            }
+            Act::SetKeyboard(hkl) => {
+                let target = self.keyboard_target();
+                if smooth_platform::kbd::set(target, hkl) {
+                    self.st.keyboard.current = hkl;
+                    self.dirty |= topic::KBD;
+                    self.after(Tick::Keyboard, 120);
+                }
+            }
         }
     }
 
@@ -456,7 +582,7 @@ impl App {
     fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
         self.cancel(Tick::Second);
-        self.dirty |= topic::TIMER;
+        self.dirty |= topic::TIMER | topic::APPS;
         if self.panel() == Some(&What::Start) {
             self.close(true);
         }
@@ -584,7 +710,107 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::FolderName => {
+                self.rename_open_folder();
+                self.set_field(None);
+            }
         }
+    }
+    pub fn rename_folder(&mut self, fid: &str) {
+        let name = self.st.draft(Field::FolderName).trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let changed = self.st.cfg.bar.folders.iter().any(|f| f.id == fid && f.name != name);
+        if changed {
+            let fid = fid.to_string();
+            self.set(|c| {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid) {
+                    f.name = name;
+                }
+            });
+            self.dirty |= topic::APPS | topic::VIEW;
+        }
+    }
+    fn rename_open_folder(&mut self) {
+        if let Some(What::Folder(fid)) = self.panel().cloned() {
+            self.rename_folder(&fid);
+        }
+    }
+    /// Merge an app dragged onto another app (creates a folder) or onto an existing folder.
+    pub fn folder_merge(&mut self, from: &str, onto: &str, on_bar: bool, monitor: isize) {
+        if from == onto || smooth_core::config::folder_id(from).is_some() {
+            return;
+        }
+        if let Some(fid) = smooth_core::config::folder_id(onto) {
+            let fid = fid.to_string();
+            if !self.st.cfg.bar.folders.iter().any(|f| f.id == fid) {
+                return;
+            }
+            let from_s = from.to_string();
+            self.set(|c| {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid) {
+                    if !f.apps.iter().any(|a| a == &from_s) {
+                        f.apps.push(from_s.clone());
+                    }
+                }
+                if on_bar {
+                    if let Some(p) = &mut c.bar.pins {
+                        p.retain(|x| x != &from_s);
+                    }
+                } else if let Some(p) = &mut c.bar.start_pins {
+                    p.retain(|x| x != &from_s);
+                }
+            });
+            if on_bar {
+                self.st.order.retain(|x| x != from);
+            }
+            self.dirty |= topic::APPS | topic::VIEW;
+            return;
+        }
+        let mut n = self.st.cfg.bar.folders.len() + 1;
+        let id = loop {
+            let candidate = format!("f{n}");
+            if !self.st.cfg.bar.folders.iter().any(|f| f.id == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let name = format!("{} {n}", tr("Folder"));
+        let key = smooth_core::config::folder_key(&id);
+        let folder = smooth_core::config::AppFolder { id: id.clone(), name: name.clone(), apps: vec![onto.to_string(), from.to_string()] };
+        let from_s = from.to_string();
+        let onto_s = onto.to_string();
+        let base_pins = if on_bar { self.st.pins().to_vec() } else { self.st.cfg.bar.start_pins.clone().unwrap_or_else(|| self.st.pins().to_vec()) };
+        let mut pins = base_pins;
+        if let Some(pos) = pins.iter().position(|x| x == &onto_s) {
+            pins[pos] = key.clone();
+        } else {
+            pins.push(key.clone());
+        }
+        pins.retain(|x| x != &from_s);
+        self.set(|c| {
+            c.bar.folders.push(folder);
+            if on_bar {
+                c.bar.pins = Some(pins);
+            } else {
+                c.bar.start_pins = Some(pins);
+            }
+        });
+        if on_bar {
+            if let Some(pos) = self.st.order.iter().position(|x| x == onto) {
+                self.st.order[pos] = key;
+            }
+            self.st.order.retain(|x| x != from);
+        }
+        self.dirty |= topic::APPS | topic::VIEW;
+        // Open the new folder with the name ready to edit.
+        self.open(What::Folder(id), Some(monitor), None);
+        let mut tb = TextBox::new(&name);
+        tb.select_all();
+        self.st.drafts.insert(Field::FolderName, tb);
+        self.set_field(Some(Field::FolderName));
+        self.dirty |= topic::EDIT | topic::VIEW;
     }
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {
@@ -598,6 +824,7 @@ impl App {
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::FolderName => self.rename_open_folder(),
             _ => {}
         }
     }

@@ -98,7 +98,21 @@ pub fn draw(ui: &mut Ui) {
                 (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
             })
             .collect();
-        ui.segments(a.cut_top(36.0), &items);
+        let mut tab_row = a.cut_top(36.0);
+        let trash = tab_row.cut_right(36.0).center(34.0, 34.0);
+        tab_row.cut_right(6.0);
+        ui.segments(tab_row, &items);
+        let can_clear = rows(st, on) > 0;
+        let clear_act = match on {
+            Tab::Stash => Act::StashClear,
+            Tab::Todo => Act::TodoClear,
+            Tab::Notes => Act::NotesClear,
+        };
+        ui.p.fill(trash, 11.0, if can_clear { c.card } else { c.card.alpha(0.45) });
+        ui.p.icon(g::DELETE, trash, 14.0, if can_clear { c.dim } else { c.faint.alpha(0.5) });
+        if can_clear {
+            ui.spot(trash, tr("Clear everything"), 11.0, clear_act).tip = Some(tr("Clear everything").into());
+        }
         a.cut_top(10.0);
         let mut list = a.cut_top(LIST);
         a.cut_top(10.0);
@@ -128,9 +142,24 @@ pub fn draw(ui: &mut Ui) {
     }
 }
 
+fn media_target(st: &State, app: &str) -> Option<Act> {
+    if app.is_empty() {
+        return None;
+    }
+    let windows = st.wins.iter().filter_map(|w| Some((st.owner.get(&w.hwnd)?.as_str(), w.aumid.as_str(), w.exe.as_str())));
+    if let Some(id) = smooth_core::tasks::media_owner(app, windows) {
+        if let Some(w) = st.wins.iter().find(|w| st.owner.get(&w.hwnd).map(String::as_str) == Some(id)) {
+            return Some(Act::Window(w.hwnd));
+        }
+        return Some(Act::App(id.to_string()));
+    }
+    Some(Act::App(app.to_string()))
+}
+
 fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
+    let open = media_target(st, &t.app);
     let tint = music_color(st);
     ui.p.fill_gradient(r, 18.0, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(0.07))], true);
     let mut a = r.inset(12.0, 12.0);
@@ -142,16 +171,25 @@ fn media(ui: &mut Ui, r: Rect) {
             ui.picture(&IconRef::App(t.app.clone()), cover.center(44.0, 44.0));
         }
     }
+    if let Some(act) = &open {
+        ui.spot(cover, tr("Open"), 13.0, act.clone());
+    }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
     if t.sources > 1 {
         let b = top.cut_right(30.0);
         ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
     }
+    if let Some(act) = open {
+        ui.spot(top, tr("Open"), 8.0, act);
+    }
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
-    let mut keys = a.cut_bottom(32.0);
     let now = t.now();
+    let lyric =
+        st.cfg.home.lyrics.then(|| st.lyrics.as_ref().filter(|(ti, ar, _)| ti == &t.title && ar == &t.artist)).flatten().and_then(|(_, _, lines)| smooth_core::lyrics::at_chunked(lines, now, 40));
+    let sub = lyric.unwrap_or(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist });
+    ui.text(sub, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, if lyric.is_some() { c.text.alpha(0.85) } else { c.dim });
+    let mut keys = a.cut_bottom(32.0);
     if t.duration > 0.0 {
         let line = rect(a.x, a.y + 3.0, a.w, 14.0);
         let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);

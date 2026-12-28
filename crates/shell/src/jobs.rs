@@ -12,12 +12,15 @@ use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use smooth_platform::util::{data_dir, hwnd, thread, to_local};
 use smooth_platform::Post;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
@@ -55,6 +58,10 @@ pub enum Msg {
     Events(Vec<Event>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
+    Lyrics(String, String, Vec<smooth_core::lyrics::Line>),
+    Widgets(Vec<(String, String, String)>),
+    Storage(crate::state::StorageMap),
+    Recycled(String, Result<bool, String>),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
@@ -380,6 +387,36 @@ pub fn agents(link: &Link) {
         link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
     });
 }
+/// Where the last `agy usage --json` output is cached.
+pub fn agy_file() -> PathBuf {
+    data_dir().join("agy.json")
+}
+/// Reads Antigravity (`agy`) quotas via `agy usage --json`, cached for five minutes.
+fn agy() -> Option<Plan> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let f = agy_file();
+    let should_run = {
+        let mut last = LAST.lock().unwrap();
+        let due = last.is_none_or(|t| t.elapsed().as_secs() >= 300);
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
+    };
+    if should_run {
+        if let Ok(out) = Command::new("agy").args(["usage", "--json"]).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output() {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if usage::agy(&text, os::util::now()).is_some() {
+                        let _ = std::fs::write(&f, text.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(&f).ok()?;
+    usage::agy(&text, age(&f)?)
+}
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
 pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
@@ -389,6 +426,7 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.codex {
             all.extend(codex());
         }
+        all.extend(agy());
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -407,12 +445,13 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
             all.extend(own);
         }
         all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
+        // Claude, Codex and Antigravity first, accounts of one service together.
         let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "agy" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         link.send(Msg::Limits(all, found));
     });
@@ -478,5 +517,156 @@ pub fn choose_icon(link: &Link, id: String) {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
         }
+    });
+}
+
+/// Fetches synced LRC lyrics once per track from LRCLIB.
+pub fn lyrics(link: &Link, title: String, artist: String, duration: f64) {
+    let link = link.clone();
+    thread("lyrics", move || {
+        let mut url = format!("https://lrclib.net/api/get?track_name={}&artist_name={}", smooth_core::search::encode(&title), smooth_core::search::encode(&artist));
+        if duration > 1.0 {
+            url.push_str(&format!("&duration={}", duration.round() as i64));
+        }
+        let lines = os::web::get(&url)
+            .ok()
+            .filter(|body| body.len() <= 256 * 1024)
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok())
+            .and_then(|v| v.get("syncedLyrics")?.as_str().map(smooth_core::lyrics::parse))
+            .unwrap_or_default();
+        link.send(Msg::Lyrics(title, artist, lines));
+    });
+}
+
+/// Reads declarative custom JSON metric widgets (`[[widgets]]` in `config.toml`).
+pub fn widgets(link: &Link, cfgs: Vec<smooth_core::widgets::WidgetCfg>) {
+    let link = link.clone();
+    thread("widgets", move || {
+        let mut out = Vec::new();
+        for w in cfgs.into_iter().take(smooth_core::widgets::MAX) {
+            if !w.valid() {
+                continue;
+            }
+            let raw = if w.source_is_remote() { fetched(&w.url) } else { std::fs::read_to_string(&w.file).unwrap_or_default() };
+            if raw.len() > 1024 * 1024 {
+                continue;
+            }
+            let val = smooth_core::widgets::extract(&raw, &w.path).map(|v| format!("{}{v}{}", w.prefix, w.suffix)).unwrap_or_else(|| "—".into());
+            let link = if w.link.starts_with("https://") { w.link } else { String::new() };
+            out.push((w.name, val, link));
+        }
+        link.send(Msg::Widgets(out));
+    });
+}
+
+/// Lightweight on-demand disk scanner for the Storage map treemap.
+pub fn scan_storage(link: &Link, letter: char, path: String, area: smooth_core::Rect) {
+    let link = link.clone();
+    thread("storage", move || {
+        use smooth_core::storage::{self, Folders, Kid, Part};
+        struct Node {
+            size: u64,
+            kids: Vec<(String, u64, Option<u32>)>,
+        }
+        struct Tree {
+            nodes: Vec<Node>,
+        }
+        impl Folders for Tree {
+            fn size(&self, folder: u32) -> u64 {
+                self.nodes.get(folder as usize).map_or(0, |n| n.size)
+            }
+            fn kids(&self, folder: u32, least: u64) -> Vec<Kid> {
+                self.nodes
+                    .get(folder as usize)
+                    .map(|n| n.kids.iter().enumerate().filter(|(_, k)| k.1 >= least).map(|(i, k)| Kid { place: i as u32, size: k.1, folder: k.2 }).collect())
+                    .unwrap_or_default()
+            }
+            fn name(&self, folder: u32, place: u32) -> String {
+                self.nodes.get(folder as usize).and_then(|n| n.kids.get(place as usize)).map(|k| k.0.clone()).unwrap_or_default()
+            }
+        }
+        fn dir_size(p: &std::path::Path, budget: &mut usize) -> u64 {
+            if *budget == 0 {
+                return 0;
+            }
+            let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+            let mut total = 0u64;
+            for entry in rd.flatten() {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    total = total.saturating_add(dir_size(&entry.path(), budget));
+                } else if let Ok(m) = entry.metadata() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+            total
+        }
+        fn build(tree: &mut Tree, p: &std::path::Path, depth: u8, budget: &mut usize) -> u32 {
+            let idx = tree.nodes.len() as u32;
+            tree.nodes.push(Node { size: 0, kids: vec![] });
+            let mut total = 0u64;
+            let mut kids = vec![];
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if ft.is_dir() {
+                        if depth < 2 {
+                            let child = build(tree, &entry.path(), depth + 1, budget);
+                            let sz = tree.nodes[child as usize].size;
+                            total = total.saturating_add(sz);
+                            kids.push((name, sz, Some(child)));
+                        } else {
+                            let sz = dir_size(&entry.path(), budget);
+                            total = total.saturating_add(sz);
+                            kids.push((name, sz, None));
+                        }
+                    } else if let Ok(m) = entry.metadata() {
+                        let sz = m.len();
+                        total = total.saturating_add(sz);
+                        kids.push((name, sz, None));
+                    }
+                }
+            }
+            tree.nodes[idx as usize] = Node { size: total, kids };
+            idx
+        }
+        let mut tree = Tree { nodes: vec![] };
+        let mut budget = 250_000usize;
+        build(&mut tree, std::path::Path::new(&path), 0, &mut budget);
+        let root_size = tree.size(0);
+        let mut extra = vec![];
+        if path.len() <= 3 {
+            if let Some(d) = os::stats::disks().into_iter().find(|d| d.letter.eq_ignore_ascii_case(&letter)) {
+                let used = d.total.saturating_sub(d.free);
+                if used > root_size {
+                    extra.push((Part::Other, used - root_size));
+                }
+                if d.free > 0 {
+                    extra.push((Part::Free, d.free));
+                }
+            }
+        }
+        let blocks = storage::layout(&tree, 0, &path, smooth_core::rect(0.0, 0.0, area.w, area.h), &extra);
+        link.send(Msg::Storage(crate::state::StorageMap { letter, path, size: root_size, blocks }));
+    });
+}
+
+/// Moves a file or folder to the Windows Recycle Bin on a worker thread.
+pub fn recycle(link: &Link, path: String) {
+    let link = link.clone();
+    thread("recycle", move || {
+        let done = os::files::recycle(&path).map_err(|e| e.message());
+        link.send(Msg::Recycled(path, done));
     });
 }

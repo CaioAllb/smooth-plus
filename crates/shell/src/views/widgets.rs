@@ -2,6 +2,7 @@
 use super::bar::*;
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::color::Color;
 use smooth_core::config::{Count, Island, Seat};
 use smooth_core::date::{span, Date, DAY};
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
@@ -30,16 +31,30 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
-            Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
+            Island::Ai => (440.0, (PAD * 2.0 + 38.0 + plans_height(st)).min(max).min(640.0)),
             Island::Github => (400.0, 260.0),
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
+            Island::Widgets => {
+                let h = if st.widgets.is_empty() { 150.0 } else { (PAD * 2.0 + 38.0 + st.widgets.len() as f32 * 44.0).min(max) };
+                (340.0, h)
+            }
             Island::Apps => {
                 let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
             }
             _ => (300.0, 200.0),
         },
+        What::Folder(fid) => {
+            let n = st.cfg.bar.folders.iter().find(|f| &f.id == fid).map_or(0, |f| f.apps.len());
+            if n == 0 {
+                (300.0, 160.0)
+            } else {
+                let cols = n.clamp(3, 4) as f32;
+                let rows = n.div_ceil(4) as f32;
+                (cols * 86.0 + 36.0, (PAD * 2.0 + 36.0 + rows * 86.0).min(max))
+            }
+        }
         _ => (300.0, 200.0),
     }
 }
@@ -58,6 +73,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
     let i = match w {
         What::Weather => return weather(ui, a),
         What::Windows(id) => return app_windows(ui, id),
+        What::Folder(fid) => return folder_panel(ui, a, fid),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
                 preview(ui, w, ui.p.area(), false, None);
@@ -128,10 +144,14 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 ui.spot(r, &name, 16.0, Act::Url(format!("{}:\\", d.letter)));
             }
             a.cut_top(6.0);
-            ui.button(a.cut_top(34.0), None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
+            let cols = a.cut_top(34.0).columns(2, 8.0);
+            let own = std::env::var("SystemDrive").ok().and_then(|d| d.chars().next()).unwrap_or('C');
+            ui.button(cols[0], None, tr("Storage map"), Kind::Primary, Act::Storage(own, format!("{own}:\\")));
+            ui.button(cols[1], None, tr("Free up space"), Kind::Normal, Act::Url("ms-settings:storagesense".into()));
         }
         Island::Ai => limits(ui, a),
         Island::Github => github(ui, a),
+        Island::Widgets => custom_widgets(ui, a),
         Island::ScreenTime => screen(ui, a),
         Island::Wallpaper => {
             title(ui, &mut a, tr("Wallpaper"), "");
@@ -149,7 +169,17 @@ pub fn draw(ui: &mut Ui, w: &What) {
                 let name = st.app_name(&t.id);
                 let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
                 s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
-                ui.picture(&IconRef::App(t.id.clone()), rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0));
+                let ir = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
+                if st.cfg.bar.squircle_icons {
+                    let (top, bot, pad) = app_tile(&t.id, &name, c.dark);
+                    draw_tile(ui.p, ir, top, bot, pad, |inside, rad| match st.icon(&t.id) {
+                        Some(b) if pad == 0.0 => ui.p.image(&b, inside, rad, 1.0),
+                        Some(b) => ui.p.image_fit(&b, inside, 1.0),
+                        None => letter(ui.p, &c, &name, inside),
+                    });
+                } else {
+                    ui.picture(&IconRef::App(t.id.clone()), ir);
+                }
                 ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
                 if !t.windows.is_empty() {
                     let col = if st.alert(t) { c.warn } else { c.accent };
@@ -266,20 +296,75 @@ pub fn window_name(w: &Window) -> String {
 fn plans(st: &State) -> impl Iterator<Item = &Plan> {
     st.accounts.iter().zip(seats(&st.cfg.ai, &st.accounts)).filter(|x| x.1 != Seat::Hidden).map(|x| x.0)
 }
-const HEAD: f32 = 30.0;
-const LIMIT: f32 = 44.0;
-const LINE: f32 = 20.0;
-/// The worst that is about to happen to an account.
-fn trouble(p: &Plan, now: i64) -> Option<String> {
+const AI_HEAD: f32 = 44.0;
+const AI_RING: f32 = 96.0;
+const LIMIT: f32 = 38.0;
+const LINE: f32 = 22.0;
+
+/// Picks the outer (longest/primary) and inner (shortest/session) windows from a plan.
+fn pair_windows(p: &Plan, now: i64) -> (Option<Window>, Option<Window>, Vec<Window>) {
+    let cur: Vec<Window> = p.windows.iter().map(|w| w.current(now)).collect();
+    if cur.is_empty() {
+        return (None, None, vec![]);
+    }
+    if cur.len() == 1 {
+        return (Some(cur[0].clone()), None, vec![]);
+    }
+    let mut order: Vec<usize> = (0..cur.len()).collect();
+    order.sort_by_key(|&i| (!cur[i].label.is_empty(), std::cmp::Reverse(cur[i].length)));
+    let outer_i = order[0];
+    let inner_i = order[1];
+    let rest = cur.iter().enumerate().filter(|(i, _)| *i != outer_i && *i != inner_i).map(|(_, w)| w.clone()).collect();
+    (Some(cur[outer_i].clone()), Some(cur[inner_i].clone()), rest)
+}
+
+/// Pace note for the bottom of a plan card.
+fn pace_note(p: &Plan, now: i64) -> Option<(String, bool)> {
+    let (outer, inner, _) = pair_windows(p, now);
+    // Warn first if any window is on track to run out before reset.
     let soon = p.windows.iter().filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
-    soon.min_by_key(|s| s.0).map(|(s, w)| format!("{}: {} {}", window_name(w), tr("at this pace runs out in"), span(s)))
+    if let Some((s, w)) = soon.min_by_key(|s| s.0) {
+        return Some((format!("{}: {}", window_name(w), tr("At this pace runs out in {}.").replace("{}", &span(s))), true));
+    }
+    // Otherwise show the projected end % for the primary (longest) window.
+    let w = outer.or(inner)?;
+    let g = w.gone(now)?;
+    if g > 0.05 && w.used > 1.0 {
+        let est = (w.used / g).round().clamp(0.0, 999.0) as u32;
+        return Some((tr("At this pace it ends at about {}.").replace("{}", &format!("{est}%")), false));
+    }
+    None
 }
+
+const CLAUDE_ROW: f32 = 60.0;
+const DIVIDER: f32 = 17.0;
+
+fn has_claude(st: &State) -> bool {
+    plans(st).any(|p| p.maker.to_ascii_lowercase().contains("claude"))
+}
+
 fn plan_height(p: &Plan, now: i64) -> f32 {
-    let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8;
-    26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE + 10.0
+    let (_, _, rest) = pair_windows(p, now);
+    let note = pace_note(p, now).is_some() as u8;
+    let spare = (p.spare > 0) as u8;
+    let extra_h = if rest.is_empty() { 0.0 } else { 8.0 + rest.len() as f32 * LIMIT };
+    let foot_h = if note + spare > 0 { 8.0 + (note + spare) as f32 * LINE } else { 0.0 };
+    AI_HEAD + 14.0 + AI_RING + extra_h + foot_h + 6.0
 }
+
 fn plans_height(st: &State) -> f32 {
-    plans(st).map(|p| plan_height(p, utc(st))).sum()
+    let all: Vec<_> = plans(st).collect();
+    let mut h: f32 = all.iter().map(|p| plan_height(p, utc(st))).sum();
+    if all.len() > 1 {
+        h += (all.len() - 1) as f32 * DIVIDER;
+    }
+    if !has_claude(st) {
+        if !all.is_empty() {
+            h += DIVIDER;
+        }
+        h += CLAUDE_ROW;
+    }
+    h
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {
@@ -290,77 +375,173 @@ fn limits(ui: &mut Ui, mut a: Rect) {
     ui.text(what, rect(a.x + w, a.y + 1.0, a.w - w - 30.0, 24.0), 12.5, 400, ui.c.faint);
     title(ui, &mut a, tr("AI limits"), "");
     ui.icon_button(gear, g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::Ai)));
-    a.cut_top(4.0);
-    if plans(st).next().is_none() {
-        let foot = a.cut_bottom(36.0);
-        ui.empty(a, g::BOLT, tr("No numbers yet"), tr("Choose where they should come from"));
-        ui.button(foot, None, tr("Choose sources"), Kind::Normal, Act::Open(What::Settings(Page::Ai)));
-        return;
-    }
+    a.cut_top(6.0);
     ui.out.body = Some((a, plans_height(st)));
 }
+
+fn claude_row(ui: &mut Ui, mut r: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let badge = r.cut_left(40.0).center(40.0, 40.0);
+    provider_icon(ui, "Claude", badge);
+    r.cut_left(12.0);
+    if !st.claude_ready {
+        let btn = r.cut_right(92.0).center(92.0, 32.0);
+        ui.button(btn, None, tr("Connect"), Kind::Primary, Act::ClaudeSetup);
+        r.cut_right(10.0);
+    }
+    let mut top = r.cut_top(24.0);
+    let nw = ui.p.measure("Claude", 16.5, 600) + 2.0;
+    ui.text("Claude", top.cut_left(nw), 16.5, 600, c.text);
+    top.cut_left(8.0);
+    let pill_txt = if st.claude_ready { tr("Connected") } else { "Code" };
+    let pw = ui.p.measure(pill_txt, 11.5, 500) + 16.0;
+    if pw <= top.w {
+        let pill = rect(top.x, top.y + 2.0, pw, 20.0);
+        ui.p.fill(pill, 10.0, c.text.alpha(0.1));
+        ui.center(pill_txt, pill, 11.5, 500, c.dim);
+    }
+    let sub = if st.claude_ready { tr("Limits appear after its next answer") } else { tr("Connect Claude Code to see limits") };
+    ui.text(sub, r, 12.0, 400, c.faint);
+}
+
 fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     let (st, c, now) = (ui.st, ui.c, utc(ui.st));
-    ui.card(r);
-    let mut q = r.inset(15.0, 13.0);
-    let mut h = q.cut_top(HEAD).inset(0.0, 1.0);
-    h.h = 22.0;
-    // The program of that service lends its icon, if it is here.
-    let app = st.apps.iter().find(|a| a.name.eq_ignore_ascii_case(&p.maker)).or_else(|| st.apps.iter().find(|a| a.name.starts_with(&p.maker)));
-    let icon = h.cut_left(22.0);
-    match app {
-        Some(a) => ui.picture(&IconRef::App(a.id.clone()), icon),
-        None => letter(ui.p, &c, &p.maker, icon),
+    let mut q = r;
+
+    // Header: rounded brand badge + name + optional pill + subtitle
+    let mut h = q.cut_top(AI_HEAD);
+    let badge = h.cut_left(40.0).center(40.0, 40.0);
+    provider_icon(ui, &p.maker, badge);
+    h.cut_left(12.0);
+    let mut top_row = h.cut_top(24.0);
+    let nw = ui.p.measure(&p.name, 16.5, 600).min(top_row.w) + 2.0;
+    ui.text(&p.name, top_row.cut_left(nw), 16.5, 600, c.text);
+    if !p.maker.is_empty() && p.maker != p.name {
+        top_row.cut_left(8.0);
+        let pw = ui.p.measure(&p.maker, 11.5, 500) + 16.0;
+        if pw <= top_row.w {
+            let pill = rect(top_row.x, top_row.y + 2.0, pw, 20.0);
+            ui.p.fill(pill, 10.0, c.text.alpha(0.1));
+            ui.center(&p.maker, pill, 11.5, 500, c.dim);
+        }
     }
-    h.cut_left(9.0);
-    if now - p.seen > 1800 {
-        let old = format!("{} {}", tr("Last seen"), span(now - p.seen));
-        let w = ui.p.measure(&old, 11.5, 400) + 4.0;
-        ui.right(&old, h.cut_right(w), 11.5, 400, c.faint);
+    let sub = if now - p.seen > 60 { tr("Plan limits, updated {} ago").replace("{}", &span(now - p.seen)) } else { tr("Plan limits").into() };
+    ui.text(&sub, h, 12.0, 400, c.faint);
+
+    q.cut_top(14.0);
+
+    // Main section: concentric dual rings on left + legend breakdown on right
+    let (outer, inner, rest) = pair_windows(p, now);
+    let mut main_row = q.cut_top(AI_RING);
+    let ring_box = main_row.cut_left(96.0);
+    let outer_col_base = c.accent;
+    let inner_col_base = c.accent.mix(c.text, 0.45);
+
+    if let Some(o) = &outer {
+        let ov = (o.used / 100.0).clamp(0.0, 1.0);
+        let outer_col = if ov > 0.8 { load_color(&c, ov) } else { outer_col_base };
+        ui.p.ring(ring_box.cx(), ring_box.cy(), 41.0, 8.5, ov, outer_col, c.track);
+        if let Some(i) = &inner {
+            let iv = (i.used / 100.0).clamp(0.0, 1.0);
+            let inner_col = if iv > 0.8 { load_color(&c, iv) } else { inner_col_base };
+            ui.p.ring(ring_box.cx(), ring_box.cy(), 29.0, 7.5, iv, inner_col, c.track.alpha(0.8));
+        }
+        let shown_center = st.cfg.ai.shown(ov);
+        let num = format!("{}", (shown_center * 100.0).round() as u32);
+        ui.center(&num, rect(ring_box.x, ring_box.cy() - 16.0, ring_box.w, 22.0), 19.0, 700, if ov > 0.8 { load_color(&c, ov) } else { c.text });
+        let tag = if st.cfg.ai.count == Count::Left { tr("LEFT") } else { tr("USED") };
+        ui.center(tag, rect(ring_box.x, ring_box.cy() + 5.0, ring_box.w, 12.0), 8.5, 600, c.dim);
     }
-    let w = ui.p.measure(&p.name, 14.0, 600).min(h.w) + 7.0;
-    ui.text(&p.name, h.cut_left(w), 14.0, 600, c.text);
-    if p.name != p.maker {
-        ui.text(&p.maker, h, 12.0, 400, c.faint);
-    }
-    for w in &p.windows {
-        let mut l = q.cut_top(LIMIT);
-        let w = w.current(now);
-        let v = w.used / 100.0;
-        let shown = st.cfg.ai.shown(v);
-        let mut t = l.cut_top(20.0);
-        ui.right(&percent(shown), t.cut_right(42.0), 13.0, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
+
+    main_row.cut_left(16.0);
+    let row_h = 26.0;
+    let mut legend = rect(main_row.x, main_row.cy() - (if inner.is_some() { 1.5 } else { 1.0 }) * row_h, main_row.w, 3.0 * row_h);
+
+    let draw_legend = |area: Rect, dot: Color, label: &str, pct: &str, right_txt: &str, pct_col: Color| {
+        let mut r = area;
+        ui.p.circle(r.x + 5.0, r.cy(), 4.5, dot);
+        r.cut_left(16.0);
+        let lw = ui.p.measure(label, 13.0, 600) + 8.0;
+        ui.text(label, r.cut_left(lw), 13.0, 600, c.text);
+        let pw = ui.p.measure(pct, 13.0, 600) + 6.0;
+        ui.text(pct, r.cut_left(pw), 13.0, 600, pct_col);
+        if !right_txt.is_empty() {
+            ui.right(right_txt, r, 11.5, 400, c.faint);
+        }
+    };
+
+    let reset_label = |w: &Window| -> String {
         let left = w.resets_at - now;
-        let when = match left {
+        match left {
             _ if w.resets_at == 0 => String::new(),
             1.. => format!("{} {}", tr("resets in"), span(left)),
             _ => tr("just reset").into(),
+        }
+    };
+
+    if let Some(o) = &outer {
+        let ov = (o.used / 100.0).clamp(0.0, 1.0);
+        let dot = if ov > 0.8 { load_color(&c, ov) } else { outer_col_base };
+        let col = if ov > 0.8 { load_color(&c, ov) } else { c.text };
+        draw_legend(legend.cut_top(row_h), dot, &window_name(o), &percent(ov), &reset_label(o), col);
+    }
+    if let Some(i) = &inner {
+        let iv = (i.used / 100.0).clamp(0.0, 1.0);
+        let dot = if iv > 0.8 { load_color(&c, iv) } else { inner_col_base };
+        let col = if iv > 0.8 { load_color(&c, iv) } else { c.text };
+        draw_legend(legend.cut_top(row_h), dot, &window_name(i), &percent(iv), &reset_label(i), col);
+    }
+    if let Some(o) = &outer {
+        let ov = (o.used / 100.0).clamp(0.0, 1.0);
+        let rem = (1.0 - ov).max(0.0);
+        let per_day = if o.resets_at > now && o.length >= 2 * DAY {
+            let days = (o.resets_at - now) as f32 / DAY as f32;
+            let daily = (rem * 100.0 / days.max(0.25)).round() as u32;
+            tr("about {} a day until then").replace("{}", &format!("{daily}%"))
+        } else {
+            String::new()
         };
-        let long = ui.p.measure(&when, 12.0, 400) + 6.0;
-        ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
-        ui.text(&window_name(&w), t, 13.0, 400, c.dim);
-        let bar = rect(l.x, l.y + 5.0, l.w, 7.0);
-        ui.p.fill(bar, 3.5, load_track(&c, v));
-        if shown > 0.0 {
-            ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(7.0), 7.0), 3.5, load_color(&c, v));
-        }
-        // Where an even pace would be by now.
-        if let Some(g) = w.gone(now) {
-            let x = bar.x + bar.w * st.cfg.ai.shown(g);
-            ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
+        let (lbl, val) = if st.cfg.ai.count == Count::Left { (tr("Left"), percent(rem)) } else { (tr("Used"), percent(ov)) };
+        draw_legend(legend.cut_top(row_h), c.track.mix(c.text, 0.2), lbl, &val, &per_day, c.dim);
+    }
+
+    // Extra windows (3rd+ limit, e.g. per-model quotas) as compact bars
+    if !rest.is_empty() {
+        q.cut_top(8.0);
+        for w in &rest {
+            let mut l = q.cut_top(LIMIT);
+            let v = (w.used / 100.0).clamp(0.0, 1.0);
+            let shown = st.cfg.ai.shown(v);
+            let mut t = l.cut_top(18.0);
+            ui.right(&percent(shown), t.cut_right(42.0), 12.5, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
+            let when = reset_label(w);
+            let long = ui.p.measure(&when, 11.5, 400) + 6.0;
+            ui.right(&when, t.cut_right(long), 11.5, 400, c.faint);
+            ui.text(&window_name(w), t, 12.5, 400, c.dim);
+            let bar = rect(l.x, l.y + 4.0, l.w, 6.0);
+            ui.p.fill(bar, 3.0, load_track(&c, v));
+            if shown > 0.0 {
+                ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(6.0), 6.0), 3.0, load_color(&c, v));
+            }
         }
     }
-    if let Some(t) = trouble(p, now) {
-        ui.text(&t, q.cut_top(LINE), 12.0, 400, c.warn);
-    }
-    if p.spare > 0 {
-        ui.text(
-            &plural(p.spare as u64, "reset left to use", "resets left to use", ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"]),
-            q.cut_top(LINE),
-            12.0,
-            400,
-            c.dim,
-        );
+
+    // Pace projection & manual resets footer
+    let note = pace_note(p, now);
+    if note.is_some() || p.spare > 0 {
+        q.cut_top(8.0);
+        if let Some((text, warn)) = note {
+            ui.text(&text, q.cut_top(LINE), 12.0, 400, if warn { c.warn } else { c.dim });
+        }
+        if p.spare > 0 {
+            ui.text(
+                &plural(p.spare as u64, "reset left to use", "resets left to use", ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"]),
+                q.cut_top(LINE),
+                12.0,
+                400,
+                c.dim,
+            );
+        }
     }
 }
 
@@ -399,6 +580,101 @@ fn streak(st: &State, today: Date) -> u64 {
     // Today does not break the streak until it is over.
     let start = if n(today) > 0 { 0 } else { 1 };
     (start..400i64).take_while(|i| n(today.add(-i)) > 0).count() as u64
+}
+
+fn custom_widgets(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    title(ui, &mut a, tr("Widgets"), "");
+    if st.widgets.is_empty() {
+        ui.empty(a, g::CODE, tr("No custom widgets"), tr("Add [[widgets]] entries in config.toml"));
+        return;
+    }
+    a.cut_top(4.0);
+    for (name, val, link) in &st.widgets {
+        let r = a.cut_top(40.0);
+        a.cut_top(4.0);
+        ui.card(r);
+        let q = r.inset(14.0, 0.0);
+        let vw = (ui.p.measure(val, 13.5, 600) + 12.0).min(q.w * 0.55);
+        let mut row = q;
+        ui.right(val, row.cut_right(vw), 13.5, 600, c.text);
+        ui.text(name, row, 13.0, 400, c.dim);
+        let act = if link.is_empty() { Act::Copy(val.clone()) } else { Act::Url(link.clone()) };
+        ui.spot(r, name, 12.0, act);
+    }
+}
+
+pub fn draw_drag_icon(ui: &mut Ui, id: &str) {
+    let (st, c) = (ui.st, ui.c);
+    let r = ui.p.area().inset(6.0, 6.0);
+    let name = st.app_name(id);
+    let key = st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
+    if st.cfg.bar.squircle_icons {
+        let (top, bot, pad) = app_tile(id, &name, c.dark);
+        draw_tile(ui.p, r, top, bot, pad, |inside, rad| match st.icon(key) {
+            Some(b) if pad == 0.0 => ui.p.image(&b, inside, rad, 1.0),
+            Some(b) => ui.p.image_fit(&b, inside, 1.0),
+            None => letter(ui.p, &c, &name, inside),
+        });
+    } else {
+        ui.picture(&IconRef::App(key.into()), r);
+    }
+}
+
+fn folder_panel(ui: &mut Ui, mut a: Rect, fid: &str) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(fd) = st.cfg.bar.folders.iter().find(|f| f.id == fid).cloned() else { return };
+    let mut head = a.cut_top(30.0);
+    ui.icon_button(head.cut_right(26.0).center(24.0, 24.0), g::CLOSE, tr("Close"), Act::Close);
+    head.cut_right(6.0);
+    if st.field == Some(Field::FolderName) {
+        ui.p.fill(head, 8.0, c.card);
+        ui.p.stroke(head, 8.0, 1.5, c.accent);
+        ui.spot(head, tr("Folder name"), 8.0, Act::Field(Field::FolderName)).role = Role::Field;
+        ui.edit(head.inset(8.0, 0.0), Field::FolderName, tr("Folder name"), 14.5);
+    } else {
+        ui.spot(head, tr("Rename"), 8.0, Act::FolderEditName(fd.id.clone())).tip = Some(tr("Rename").into());
+        let tw = ui.p.measure(&fd.name, 15.0, 600).min((head.w - 24.0).max(0.0));
+        ui.text(&fd.name, rect(head.x + 2.0, head.y, tw + 2.0, head.h), 15.0, 600, c.text);
+        ui.p.icon(g::EDIT, rect(head.x + tw + 8.0, head.y, 14.0, head.h), 12.0, c.faint);
+    }
+    a.cut_top(8.0);
+    if fd.apps.is_empty() {
+        ui.empty(a, g::FOLDER, tr("Empty folder"), tr("Right-click an app to add it here"));
+        return;
+    }
+    let cols = fd.apps.len().clamp(3, 4);
+    for row in fd.apps.chunks(cols) {
+        let rr = a.cut_top(86.0);
+        for (id, cell) in row.iter().zip(rr.columns(cols, 2.0)) {
+            let r = cell.inset(2.0, 2.0);
+            if st.folder_out.as_deref() == Some(id.as_str()) {
+                ui.p.fill(r, 14.0, c.bad.alpha(0.22));
+                ui.p.stroke(r, 14.0, 2.0, c.bad);
+            } else if st.folder_drop.as_deref() == Some(id.as_str()) {
+                ui.p.fill(r, 14.0, c.accent.alpha(0.20));
+                ui.p.stroke(r, 14.0, 2.0, c.accent);
+            }
+            let name = st.app_name(id);
+            let s = ui.spot(r, &name, 14.0, Act::Launch(id.clone()));
+            s.alt = Act::FolderToggleApp(fd.id.clone(), id.clone());
+            s.drag = Some(id.clone());
+            s.tip = Some(tr("Drag to reorder").into());
+            let ir = rect(r.cx() - 18.0, r.y + 12.0, 36.0, 36.0);
+            let key = st.cfg.bar.icons.get(id).map_or(id.as_str(), |s| s.as_str());
+            if st.cfg.bar.squircle_icons {
+                let (top, bot, pad) = app_tile(id, &name, c.dark);
+                draw_tile(ui.p, ir, top, bot, pad, |inside, rad| match st.icon(key) {
+                    Some(b) if pad == 0.0 => ui.p.image(&b, inside, rad, 1.0),
+                    Some(b) => ui.p.image_fit(&b, inside, 1.0),
+                    None => letter(ui.p, &c, &name, inside),
+                });
+            } else {
+                ui.picture(&IconRef::App(key.into()), ir);
+            }
+            ui.center(&name, rect(r.x + 4.0, r.bottom() - 26.0, r.w - 8.0, 18.0), 11.5, 400, c.text);
+        }
+    }
 }
 
 fn screen(ui: &mut Ui, mut a: Rect) {
@@ -528,9 +804,22 @@ pub fn body(ui: &mut Ui, w: &What) {
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
         let all: Vec<_> = plans(st).cloned().collect();
-        for p in &all {
+        let draw_sep = |ui: &mut Ui, a: &mut Rect| {
+            let d = a.cut_top(DIVIDER);
+            ui.p.fill(rect(d.x, d.cy() - 0.5, d.w, 1.0), 0.0, ui.c.line);
+        };
+        for (i, p) in all.iter().enumerate() {
+            if i > 0 {
+                draw_sep(ui, &mut a);
+            }
             let r = a.cut_top(plan_height(p, utc(st)));
-            plan(ui, rect(r.x, r.y, r.w, r.h - 10.0), p);
+            plan(ui, r, p);
+        }
+        if !has_claude(st) {
+            if !all.is_empty() {
+                draw_sep(ui, &mut a);
+            }
+            claude_row(ui, a.cut_top(CLAUDE_ROW));
         }
         return;
     }

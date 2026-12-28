@@ -155,6 +155,8 @@ pub struct Overlay {
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
+    /// Floating app icon following the pointer during a folder drag.
+    drag_icon: Option<Surface>,
     target: Option<[Frame; 2]>,
     leaving: Vec<(Surface, Option<Carrier>)>,
     /// Drag previews fading out after a drop, and when to remove them.
@@ -219,6 +221,7 @@ impl Overlay {
             menu: None,
             tip: None,
             cargo: None,
+            drag_icon: None,
             target: None,
             leaving: vec![],
             fading_drags: vec![],
@@ -424,6 +427,7 @@ impl Overlay {
             }
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
+        self.show_drag_icon(st, motion, dirty)?;
         if self.cargo.is_none() {
             self.pictures(motion);
         }
@@ -497,6 +501,33 @@ impl Overlay {
                 for f in t {
                     f.hide(motion.popover())?;
                 }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+    /// Render the floating app icon that follows the pointer when dragging out of a folder.
+    fn show_drag_icon(&mut self, st: &State, motion: Motion, dirty: u32) -> Result<()> {
+        let target = st.drag_icon.as_ref().filter(|(_, _, _, mon)| *mon == self.m.id).map(|(id, x, y, _)| (What::DragIcon(id.clone()), rect(x - 24.0, y - 24.0, 48.0, 48.0)));
+        if target.is_none() && self.drag_icon.is_none() {
+            return Ok(());
+        }
+        let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
+        let size = (self.m.w as f32, self.m.h as f32);
+        match (self.drag_icon.as_mut(), &target) {
+            (Some(s), Some((what, r))) => {
+                s.update(&cx, what, *r, dirty, None)?;
+            }
+            (None, Some((what, r))) => {
+                let s = Surface::new(&cx, &self.style, size, what, *r, (0.0, 0.0))?;
+                self.panels.Children()?.InsertAtTop(&s.glass.root)?;
+                s.glass.show()?;
+                self.drag_icon = Some(s);
+            }
+            (Some(_), None) => {
+                let s = self.drag_icon.take().unwrap();
+                s.glass.pop_out(motion.popover().mul_f32(0.7))?;
+                self.leaving.push((s, None));
             }
             (None, None) => {}
         }

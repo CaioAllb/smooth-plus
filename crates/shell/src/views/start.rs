@@ -91,9 +91,24 @@ fn recent(st: &State) -> usize {
 }
 
 fn tile(ui: &mut Ui, r: Rect, id: &str) {
-    let name = ui.st.app_name(id);
     let q = r.inset(4.0, 3.0);
-    ui.spot(q, &name, 16.0, Act::Launch(id.into())).alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
+    if ui.st.folder_drop.as_deref() == Some(id) {
+        ui.p.fill(q, 16.0, ui.c.accent.alpha(0.20));
+        ui.p.stroke(q, 16.0, 2.0, ui.c.accent);
+    }
+    if let Some(fid) = smooth_core::config::folder_id(id) {
+        let Some(folder) = ui.st.cfg.bar.folders.iter().find(|f| f.id == fid).cloned() else { return };
+        let s = ui.spot(q, &folder.name, 16.0, Act::Toggle(What::Folder(folder.id.clone())));
+        s.alt = Act::Open(What::Menu(Menu::Folder(folder.id)));
+        s.drag = Some(id.into());
+        draw_folder_icon(ui, rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0), &folder.apps);
+        ui.center(&folder.name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
+        return;
+    }
+    let name = ui.st.app_name(id);
+    let s = ui.spot(q, &name, 16.0, Act::Launch(id.into()));
+    s.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
+    s.drag = Some(id.into());
     let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
     ui.picture(&IconRef::App(key.into()), rect(q.cx() - 20.0, q.y + 12.0, 40.0, 40.0));
     ui.center(&name, rect(q.x + 5.0, q.bottom() - 28.0, q.w - 10.0, 20.0), 12.0, 400, ui.c.text);
@@ -102,7 +117,13 @@ fn tile(ui: &mut Ui, r: Rect, id: &str) {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
-    ui.text(tr("Pinned"), a.cut_top(30.0).inset(6.0, 0.0), 13.0, 600, c.dim);
+    let mut head = a.cut_top(30.0).inset(6.0, 0.0);
+    let nf = head.cut_right(112.0).center(108.0, 24.0);
+    ui.p.fill(nf, 8.0, c.card);
+    ui.p.icon(g::ADD, rect(nf.x + 8.0, nf.y, 14.0, nf.h), 11.0, c.dim);
+    ui.center(tr("New folder"), rect(nf.x + 18.0, nf.y, nf.w - 22.0, nf.h), 11.5, 600, c.dim);
+    ui.spot(nf, tr("New folder"), 8.0, Act::FolderNew);
+    ui.text(tr("Pinned"), head, 13.0, 600, c.dim);
     let pins = pinned(st);
     if pins.is_empty() {
         ui.text(tr("Right-click an app to pin it here"), a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
