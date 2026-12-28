@@ -403,6 +403,7 @@ impl App {
                         p.retain(|x| x != &key);
                     }
                 });
+                self.st.order.retain(|x| x != &key);
                 if self.panel() == Some(&What::Folder(fid)) {
                     self.close(false);
                 }
@@ -418,6 +419,7 @@ impl App {
                         }
                     }
                 });
+                self.prune_empty_folder(&fid);
                 self.dirty |= topic::APPS | topic::VIEW;
             }
             Act::FolderPinBar(fid, on) => {
@@ -456,6 +458,12 @@ impl App {
                 self.st.drafts.insert(Field::FolderName, tb);
                 self.set_field(Some(Field::FolderName));
                 self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::ClearRecent => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                self.st.recent.clear();
+                self.set(|c| c.search.recent_since = Some(now));
+                self.dirty |= topic::VIEW;
             }
             Act::Reveal(p) => {
                 self.expect();
@@ -736,6 +744,29 @@ impl App {
         if let Some(What::Folder(fid)) = self.panel().cloned() {
             self.rename_folder(&fid);
         }
+    }
+    /// Delete a folder automatically once its last app has been removed.
+    pub fn prune_empty_folder(&mut self, fid: &str) {
+        let empty = self.st.cfg.bar.folders.iter().find(|f| f.id == fid).is_some_and(|f| f.apps.is_empty());
+        if !empty {
+            return;
+        }
+        let key = smooth_core::config::folder_key(fid);
+        let fid_s = fid.to_string();
+        self.set(|c| {
+            c.bar.folders.retain(|f| f.id != fid_s);
+            if let Some(p) = &mut c.bar.pins {
+                p.retain(|x| x != &key);
+            }
+            if let Some(p) = &mut c.bar.start_pins {
+                p.retain(|x| x != &key);
+            }
+        });
+        self.st.order.retain(|x| x != &key);
+        if self.panel() == Some(&What::Folder(fid_s)) {
+            self.close(false);
+        }
+        self.dirty |= topic::APPS | topic::VIEW;
     }
     /// Merge an app dragged onto another app (creates a folder) or onto an existing folder.
     pub fn folder_merge(&mut self, from: &str, onto: &str, on_bar: bool, monitor: isize) {

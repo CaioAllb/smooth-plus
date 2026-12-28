@@ -134,7 +134,9 @@ pub fn body(ui: &mut Ui) {
         }
     }
     if recent(st) > 0 {
-        ui.text(tr("Recent"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
+        let mut rhead = a.cut_top(34.0).inset(6.0, 0.0);
+        ui.icon_button(rhead.cut_right(26.0).center(24.0, 24.0), g::DELETE, tr("Clear recent"), Act::ClearRecent).tip = Some(tr("Clear recent").into());
+        ui.text(tr("Recent"), rhead, 13.0, 600, c.dim);
         for row in st.recent[..recent(st)].chunks(2) {
             for ((name, path), mut r) in row.iter().zip(a.cut_top(48.0).columns(2, 6.0)) {
                 r = r.inset(2.0, 2.0);

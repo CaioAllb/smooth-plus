@@ -40,13 +40,13 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable
       - name: Build release
         shell: bash
-        env:
-          SMOOTH_VERSION: 0.5.${{ github.run_number }}
         run: |
-          cargo build --release --locked -p smooth-shell
+          VER="$(tr -d '\r\n ' < VERSION)"
+          echo "SMOOTH_VERSION=$VER" >> "$GITHUB_ENV"
+          SMOOTH_VERSION="$VER" cargo build --release --locked -p smooth-shell
           ver="$(target/release/smooth.exe --version | tr -d '\r')"
           echo "Built: $ver"
-          test "$ver" = "Smooth $SMOOTH_VERSION"
+          test "$ver" = "Smooth $VER"
       - uses: actions/upload-artifact@v4
         with:
           name: smooth-x64
@@ -56,7 +56,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          VER: 0.5.${{ github.run_number }}
         run: |
+          $ver = $env:SMOOTH_VERSION
+          gh release view "v$ver" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release v$ver already exists; skipping."
+            exit 0
+          }
           $notes = (git log -1 --pretty=%B).Trim()
-          gh release create "v$env:VER" target/release/smooth.exe --title "Smooth $env:VER" --notes "$notes" --latest
+          gh release create "v$ver" target/release/smooth.exe --title "Smooth $ver" --notes "$notes" --latest

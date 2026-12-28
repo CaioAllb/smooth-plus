@@ -1594,7 +1594,7 @@ impl App {
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 if self.st.cfg.search.recent {
-                    jobs::recent(&self.link);
+                    jobs::recent(&self.link, self.st.cfg.search.recent_since);
                 }
             }
             What::Clips => self.open_clips(),

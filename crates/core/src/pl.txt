@@ -545,3 +545,4 @@ They wait in the pill for a moment, to be dragged where you need them = Czekają
 Rename = Zmień nazwę
 Folder name = Nazwa folderu
 Drag to reorder = Przeciągnij, aby zmienić kolejność
+Clear recent = Wyczyść ostatnie

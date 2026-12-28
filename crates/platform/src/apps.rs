@@ -365,15 +365,22 @@ fn pin(list: &[u8]) -> Option<Shortcut> {
 }
 
 /// Recently used documents, newest first: name and full path.
-pub fn recent(max: usize) -> Vec<(String, String)> {
+pub fn recent(max: usize, since: Option<u64>) -> Vec<(String, String)> {
     let Some(dir) = std::env::var_os("APPDATA") else { return vec![] };
+    let cutoff = since.map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
     let dir = PathBuf::from(dir).join(r"Microsoft\Windows\Recent");
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|f| f.path().extension().is_some_and(|e| e == "lnk"))
-        .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
+        .filter_map(|f| {
+            let m = f.metadata().ok()?.modified().ok()?;
+            if cutoff.is_some_and(|c| m <= c) {
+                return None;
+            }
+            Some((m, f.path()))
+        })
         .collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.0));
     let mut out: Vec<(String, String)> = vec![];

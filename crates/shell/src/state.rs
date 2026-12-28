@@ -226,6 +226,7 @@ pub enum Act {
     FolderPinBar(String, bool),
     FolderPinStart(String, bool),
     FolderEditName(String),
+    ClearRecent,
     Copy(String),
     Town(Town),
     Set(Change),

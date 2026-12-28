@@ -630,45 +630,11 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    fn drag_start_app(&mut self, n: usize, x: f32, y: f32) {
-        let Grab::StartApp(id) = &self.grab else { return };
-        if smooth_core::config::folder_id(id).is_some() {
-            return;
-        }
-        let id = id.clone();
-        let target = self.screens[n].surface(Slot::Pop).and_then(|s| {
-            let (lx, ly) = (x - s.rect.x, y - s.rect.y);
-            s.page.out.spots.iter().find_map(|p| {
-                let d = p.drag.as_ref()?;
-                (d != &id && p.r.contains(lx, ly)).then(|| d.clone())
-            })
-        });
-        if target != self.st.folder_drop {
-            self.st.folder_drop = target;
-            self.dirty |= topic::VIEW;
-        }
-    }
-    fn drop_start_app(&mut self, n: usize, id: &str) {
-        let target = self.st.folder_drop.take();
-        if let Some(onto) = target {
-            let monitor = self.screens[n].m.id;
-            self.folder_merge(id, &onto, false, monitor);
-        } else {
-            self.dirty |= topic::VIEW;
-        }
-    }
-    fn drag_folder_app(&mut self, n: usize, x: f32, y: f32) {
-        let Grab::FolderApp { fid, id } = &self.grab else { return };
-        let (fid, id) = (fid.clone(), id.clone());
+    fn bar_gap_at(&self, n: usize, x: f32, y: f32) -> Option<usize> {
         let monitor = self.screens[n].m.id;
-        self.st.drag_icon = Some((id.clone(), x, y, monitor));
-        self.dirty |= topic::VIEW;
-
-        // Check if dragging over the taskbar apps island to open a responsive insertion gap.
         let old_gap = self.st.bar_insert_at.filter(|_| self.st.bar_insert_mon == monitor);
-        let new_gap = self.screens[n].surface(Slot::Bar(Island::Apps)).and_then(|s| {
-            let hit = s.rect.inset(-8.0, -18.0).contains(x, y);
-            if !hit {
+        self.screens[n].surface(Slot::Bar(Island::Apps)).and_then(|s| {
+            if !s.rect.inset(-8.0, -18.0).contains(x, y) {
                 return None;
             }
             let centres: Vec<f32> = s.page.out.spots.iter().filter(|p| p.drag.is_some()).map(|p| p.r.cx() + s.rect.x).collect();
@@ -686,7 +652,95 @@ impl App {
                 })
                 .count();
             Some(idx)
+        })
+    }
+    fn pin_bar_at(&mut self, n: usize, id: &str, idx: usize, from_folder: Option<&str>) {
+        let monitor = self.screens[n].m.id;
+        let tasks = self.st.tasks_on(monitor);
+        let before_id = tasks.get(idx).map(|t| t.id.clone());
+        let id_s = id.to_string();
+        let fid_s = from_folder.map(|f| f.to_string());
+        let mut pins = self.st.pins().to_vec();
+        pins.retain(|p| p != &id_s);
+        let pin_pos = before_id.as_ref().and_then(|bid| pins.iter().position(|p| p == bid)).unwrap_or(pins.len());
+        pins.insert(pin_pos, id_s.clone());
+        self.set(|c| {
+            if let Some(fid) = &fid_s {
+                if let Some(f) = c.bar.folders.iter_mut().find(|f| &f.id == fid) {
+                    f.apps.retain(|a| a != &id_s);
+                }
+            }
+            c.bar.pins = Some(pins);
         });
+        self.st.order.retain(|o| o != &id_s);
+        let ord_pos = before_id.as_ref().and_then(|bid| self.st.order.iter().position(|o| o == bid)).unwrap_or(self.st.order.len());
+        self.st.order.insert(ord_pos, id_s);
+        if let Some(fid) = from_folder {
+            self.prune_empty_folder(fid);
+        }
+        self.windows();
+        self.dirty |= topic::APPS | topic::VIEW;
+    }
+    fn pop_drag_target(&self, n: usize, id: &str, x: f32, y: f32) -> Option<String> {
+        let s = self.screens[n].surface(Slot::Pop)?;
+        let (lx, ly) = (x - s.rect.x, y - s.rect.y);
+        let place = s.page.hit(lx, ly)?;
+        let d = s.page.spot(place)?.drag.as_ref()?;
+        (d != id).then(|| d.clone())
+    }
+    fn drag_start_app(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::StartApp(id) = &self.grab else { return };
+        let id = id.clone();
+        let monitor = self.screens[n].m.id;
+        self.st.drag_icon = Some((id.clone(), x, y, monitor));
+        self.dirty |= topic::VIEW;
+
+        // Allow dragging from Start menu straight onto the taskbar with a responsive insertion gap.
+        let old_gap = self.st.bar_insert_at.filter(|_| self.st.bar_insert_mon == monitor);
+        let new_gap = self.bar_gap_at(n, x, y);
+        if new_gap != old_gap {
+            self.st.bar_insert_at = new_gap;
+            self.st.bar_insert_mon = monitor;
+            self.dirty |= topic::VIEW;
+        }
+        if new_gap.is_some() {
+            self.st.folder_drop = None;
+            return;
+        }
+
+        if smooth_core::config::folder_id(&id).is_some() {
+            return;
+        }
+        let target = self.pop_drag_target(n, &id, x, y);
+        if target != self.st.folder_drop {
+            self.st.folder_drop = target;
+            self.dirty |= topic::VIEW;
+        }
+    }
+    fn drop_start_app(&mut self, n: usize, id: &str) {
+        self.st.drag_icon = None;
+        let target = self.st.folder_drop.take();
+        if let Some(idx) = self.st.bar_insert_at.take() {
+            self.pin_bar_at(n, id, idx, None);
+            return;
+        }
+        if let Some(onto) = target {
+            let monitor = self.screens[n].m.id;
+            self.folder_merge(id, &onto, false, monitor);
+        } else {
+            self.dirty |= topic::VIEW;
+        }
+    }
+    fn drag_folder_app(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::FolderApp { fid, id } = &self.grab else { return };
+        let (fid, id) = (fid.clone(), id.clone());
+        let monitor = self.screens[n].m.id;
+        self.st.drag_icon = Some((id.clone(), x, y, monitor));
+        self.dirty |= topic::VIEW;
+
+        // Check if dragging over the taskbar apps island to open a responsive insertion gap.
+        let old_gap = self.st.bar_insert_at.filter(|_| self.st.bar_insert_mon == monitor);
+        let new_gap = self.bar_gap_at(n, x, y);
         if new_gap != old_gap {
             self.st.bar_insert_at = new_gap;
             self.st.bar_insert_mon = monitor;
@@ -710,13 +764,7 @@ impl App {
             }
             return;
         }
-        let target = self.screens[n].surface(Slot::Pop).and_then(|s| {
-            let (lx, ly) = (x - s.rect.x, y - s.rect.y);
-            s.page.out.spots.iter().find_map(|p| {
-                let d = p.drag.as_ref()?;
-                (d != &id && p.r.contains(lx, ly)).then(|| d.clone())
-            })
-        });
+        let target = self.pop_drag_target(n, &id, x, y);
         if let Some(onto) = &target {
             if let Some(folder) = self.st.cfg.bar.folders.iter_mut().find(|f| f.id == fid) {
                 if let (Some(a), Some(b)) = (folder.apps.iter().position(|x| x == &id), folder.apps.iter().position(|x| x == onto)) {
@@ -736,27 +784,8 @@ impl App {
         self.st.folder_drop = None;
         self.st.folder_out = None;
         self.st.drag_icon = None;
-        let insert_at = self.st.bar_insert_at.take();
-        if let Some(idx) = insert_at {
-            let monitor = self.screens[n].m.id;
-            let tasks = self.st.tasks_on(monitor);
-            let before_id = tasks.get(idx).map(|t| t.id.clone());
-            let (fid_s, id_s) = (fid.to_string(), id.to_string());
-            let mut pins = self.st.pins().to_vec();
-            pins.retain(|p| p != &id_s);
-            let pin_pos = before_id.as_ref().and_then(|bid| pins.iter().position(|p| p == bid)).unwrap_or(pins.len());
-            pins.insert(pin_pos, id_s.clone());
-            self.set(|c| {
-                if let Some(f) = c.bar.folders.iter_mut().find(|f| f.id == fid_s) {
-                    f.apps.retain(|a| a != &id_s);
-                }
-                c.bar.pins = Some(pins);
-            });
-            self.st.order.retain(|o| o != &id_s);
-            let ord_pos = before_id.as_ref().and_then(|bid| self.st.order.iter().position(|o| o == bid)).unwrap_or(self.st.order.len());
-            self.st.order.insert(ord_pos, id_s);
-            self.windows();
-            self.dirty |= topic::APPS | topic::VIEW;
+        if let Some(idx) = self.st.bar_insert_at.take() {
+            self.pin_bar_at(n, id, idx, Some(fid));
             return;
         }
         let outside = self.screens[n].surface(Slot::Pop).is_none_or(|s| !s.rect.inset(-4.0, -4.0).contains(x, y));
@@ -767,6 +796,7 @@ impl App {
                     f.apps.retain(|a| a != &id_s);
                 }
             });
+            self.prune_empty_folder(fid);
             self.dirty |= topic::APPS | topic::VIEW;
             return;
         }
