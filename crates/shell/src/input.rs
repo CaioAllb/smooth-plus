@@ -149,18 +149,18 @@ impl App {
                         self.grab = Grab::Island(i);
                         self.drag_island(n, i, x);
                     }
-                    (Slot::Pop, Some(key)) if far > APP_DRAG && matches!(self.panel(), Some(What::Start)) => {
-                        let place = *place;
+                    (s, Some(key)) if far > APP_DRAG && Some(*s) == self.panel_slot() && matches!(self.panel(), Some(What::Start)) => {
+                        let (s, place) = (*s, *place);
                         self.hide_tip();
-                        self.feel(n, Slot::Pop, place, None);
+                        self.feel(n, s, place, None);
                         self.grab = Grab::StartApp(key);
                         self.drag_start_app(n, x, y);
                     }
-                    (Slot::Pop, Some(key)) if far > APP_DRAG => {
+                    (s, Some(key)) if far > APP_DRAG && Some(*s) == self.panel_slot() => {
                         if let Some(What::Folder(fid)) = self.panel().cloned() {
-                            let place = *place;
+                            let (s, place) = (*s, *place);
                             self.hide_tip();
-                            self.feel(n, Slot::Pop, place, None);
+                            self.feel(n, s, place, None);
                             self.grab = Grab::FolderApp { fid, id: key };
                             self.drag_folder_app(n, x, y);
                         }
@@ -681,8 +681,16 @@ impl App {
         self.windows();
         self.dirty |= topic::APPS | topic::VIEW;
     }
+    fn panel_slot(&self) -> Option<Slot> {
+        let w = self.panel()?;
+        Some(match crate::overlay::grows_from(&self.st, w) {
+            Some(i) => Slot::Bar(i),
+            None => Slot::Pop,
+        })
+    }
     fn pop_drag_target(&self, n: usize, id: &str, x: f32, y: f32) -> Option<String> {
-        let s = self.screens[n].surface(Slot::Pop)?;
+        let slot = self.panel_slot()?;
+        let s = self.screens[n].surface(slot)?;
         let (lx, ly) = (x - s.rect.x, y - s.rect.y);
         let place = s.page.hit(lx, ly)?;
         let d = s.page.spot(place)?.drag.as_ref()?;
