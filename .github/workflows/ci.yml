@@ -52,30 +52,3 @@ jobs:
         with:
           name: smooth-${{ matrix.arch }}
           path: target/release/smooth.exe
-
-  publish:
-    needs: release
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: smooth-*
-          path: dist
-          merge-multiple: false
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          mv dist/smooth-x64/smooth.exe dist/smooth.exe
-          mv dist/smooth-arm64/smooth.exe dist/smooth-arm64.exe
-          if gh release view "v$VER" >/dev/null 2>&1; then
-            echo "Release v$VER already exists; skipping."
-            exit 0
-          fi
-          NOTES="$(git log -1 --pretty=%B)"
-          gh release create "v$VER" dist/smooth.exe dist/smooth-arm64.exe --title "Smooth Plus $VER" --notes "$NOTES" --latest
